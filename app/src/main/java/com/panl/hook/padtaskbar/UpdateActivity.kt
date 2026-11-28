@@ -108,7 +108,6 @@ class UpdateActivity : ComponentActivity() {
                             onBack = { finish() },
                             onCheck = { check() },
                             onDownload = { download() },
-                            onGithub = { openUrl(Update.GITHUB_URL) },
                             onPage = { openUrl(st.pageUrl) }
                         )
                     }
@@ -219,7 +218,6 @@ private fun UpdateScreen(
     onBack: () -> Unit,
     onCheck: () -> Unit,
     onDownload: () -> Unit,
-    onGithub: () -> Unit,
     onPage: () -> Unit
 ) {
     Column(Modifier.fillMaxSize()) {
@@ -262,8 +260,7 @@ private fun UpdateScreen(
         ActionBar(
             canDownload = st.hasNew && st.apkUrl != null,
             onCheck = onCheck,
-            onDownload = onDownload,
-            onGithub = onGithub
+            onDownload = onDownload
         )
     }
 }
@@ -436,7 +433,7 @@ private fun NotesCard(st: UpdatePageState, onPage: () -> Unit) {
 }
 
 /**
- * 底部三个圆形操作，等分排开。
+ * 底部两个圆形操作，居中排开。
  *
  * 「下载更新」在没有新版或这一版没挂 APK 时置灰——按钮还在原位，只是点不动，
  * 比直接隐藏更容易让人明白「这个动作现在不存在」。
@@ -445,19 +442,18 @@ private fun NotesCard(st: UpdatePageState, onPage: () -> Unit) {
 private fun ActionBar(
     canDownload: Boolean,
     onCheck: () -> Unit,
-    onDownload: () -> Unit,
-    onGithub: () -> Unit
+    onDownload: () -> Unit
 ) {
     Row(
         Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+        horizontalArrangement = Arrangement.spacedBy(56.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
         CircleAction(
-            icon = R.drawable.ic_update,
+            icon = R.drawable.ic_refresh,
             label = stringResource(R.string.update_btn_check),
             primary = true
         ) { onCheck() }
@@ -466,10 +462,6 @@ private fun ActionBar(
             label = stringResource(R.string.update_btn_download),
             enabled = canDownload
         ) { onDownload() }
-        CircleAction(
-            icon = R.drawable.ic_github,
-            label = stringResource(R.string.update_btn_github)
-        ) { onGithub() }
     }
 }
 
@@ -505,7 +497,7 @@ private fun CircleAction(
                     primary -> scheme.onPrimary
                     else -> scheme.onSurfaceVariant
                 },
-                modifier = Modifier.size(26.dp)
+                modifier = Modifier.size(30.dp)
             )
         }
         Spacer(Modifier.height(8.dp))
