@@ -1,0 +1,1790 @@
+package com.panl.hook.padtaskbar;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.res.Resources;
+import android.net.Uri;
+import android.provider.Settings;
+
+import java.util.HashMap;
+import java.util.HashSet;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+/**
+ * 系统桌面（com.android.launcher）Pad 任务栏：显示「悬浮 / 常驻」选择项，并让所选值真正生效。
+ *
+ * 原版限制有两处（均由 AppFeatureUtils.isTablet() 触发）：
+ * 1. LauncherTaskbarSettingFragment.initPreference：Pad 上把 key_taskbar_transient_state 菜单 setVisible(false)。
+ * 2. TaskbarSettingsConfig.isTaskbarTransientState：Pad + 手势导航时，若存的值是「常驻」，
+ *    会被强制改写为悬浮。
+ */
+public class MainHook implements IXposedHookLoadPackage {
+
+    private static final String PKG = "com.android.launcher";
+    private static final String TAG = "[PadTaskbarMod] ";
+
+    /**
+     * 版本横幅：每次注入先打这一行。
+     *
+     * 加它的原因很实际——之前排查「模块不生效」时，日志里的报错文本在 2.76 / 2.77 上一模一样，
+     * 分不清手机里装的到底是哪一版。现在只要在 LSPosed 日志里搜 `v2.78`，
+     * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
+     * 改版本号时两边都要改（这里和 app/build.gradle）。
+     */
+    private static final String VERSION = "v2.86 (187)";
+
+    /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
+    private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
+    private static final String[] N_ICON = {"oplus_taskbar_icon_size"};
+    /** 触控区只改高度（上下方向）。宽度 oplus_taskbar_icon_touch_size 决定图标间距，保持原版不动。 */
+    private static final String[] N_TOUCH = {"oplus_taskbar_icon_touch_size_height"};
+
+    private static final int T_HEIGHT = 0, T_ICON = 1, T_TOUCH = 2;
+
+    // 桌面进程内的配置缓存：进程启动后只读一次，修改后需重启系统桌面
+    private static volatile boolean sLoaded;
+    private static volatile boolean sEnabled;
+    private static volatile boolean sForcePhone;
+    private static volatile boolean sHideHandle;
+    private static volatile boolean sBlur;
+    private static volatile int sBlurDepth = Cfg.DEF_BLUR_DEPTH;
+    private static volatile int sHeight = Cfg.DEF_HEIGHT, sIcon = Cfg.DEF_ICON, sTouch = Cfg.DEF_TOUCH;
+    /** Dock 栏圆角：开关关闭时不介入（保持原版胶囊）。 */
+    private static volatile boolean sRadiusDockOn;
+    private static volatile int sRadiusDock = Cfg.DEF_RADIUS_DOCK;
+
+    /** 桌面底栏模糊：只在 OplusHotseat 自己的方法里放行几个判断，作用域靠这个标记限定。 */
+    private static final ThreadLocal<Boolean> sInDockBg = new ThreadLocal<>();
+    private static volatile ClassLoader sLoader;
+    /** 底栏（Dock）自己的模糊控制器实例，用来精确限定圆角修改的作用域。 */
+    private static volatile Object sDockBlurProp;
+    /** 兜底背景的节流，避免每帧重建。 */
+    private static volatile long sLastFallbackAt;
+    private static volatile int sFallbackCount;
+    /** 让桌面自己建背景的尝试次数 / 时间（失败时不能每帧都试，setDockerBackground 里有 Canvas、Paint 等开销）。 */
+    private static volatile long sLastBuildAt;
+    private static volatile int sBuildAttempts;
+    /** 诊断日志去重，每条只打一次，避免刷屏。 */
+    private static final HashSet<String> sLogged = new HashSet<>();
+    /** 悬浮/常驻读取日志的节流（切换时可能被调用几十次）。 */
+    private static volatile long sTransientLogAt;
+    /**
+     * 当前的显示方式（{@link Cfg#K_TRANSIENT}），500ms 节流缓存。
+     *
+     * 桌面读这个值的频率很高（每次布局都可能问），直接读 Settings 有 Binder 开销，
+     * 所以缓存在这里；设置页改完最多半秒后生效。
+     */
+    private static volatile int sTransientMode = Cfg.TRANSIENT_UNSET;
+    private static volatile long sTransientModeAt;
+    /** 任务栏收起状态机的属性持有者（TaskbarStashController$StatePropertyHolder），用来强制展开。 */
+    private static volatile Object sStashHolder;
+
+    /** 上次看到的「桌面图标刷新令牌」；-1 = 还没读过，第一次只记录不重载。 */
+    private static volatile int sIconRefreshSeen = -1;
+
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+        if (!PKG.equals(lp.packageName)) return;
+        ClassLoader cl = lp.classLoader;
+        sLoader = cl;
+        XposedBridge.log(TAG + "===== " + VERSION + " 注入 com.android.launcher =====");
+        StringBuilder sb = new StringBuilder();
+        sb.append(runHook("Config", cl, this::hookConfig) ? "config=ok " : "config=FAIL ");
+        sb.append(runHook("Persistent", cl, this::hookPersistent) ? "persist=ok " : "persist=FAIL ");
+        sb.append(runHook("SettingsPage", cl, this::hookSettingsPage) ? "settings=ok " : "settings=skip ");
+        sb.append(runHook("Size", cl, this::hookSize) ? "size=ok " : "size=FAIL ");
+        sb.append(runHook("PhoneForce", cl, this::hookPhoneForce) ? "phone=ok " : "phone=FAIL ");
+        sb.append(runHook("HideHandle", cl, this::hookHideHandle) ? "handle=ok " : "handle=FAIL ");
+        sb.append(runHook("DockBlur", cl, this::hookDockBlur) ? "dock=ok " : "dock=FAIL ");
+        sb.append(runHook("IconRefresh", cl, this::hookIconRefresh) ? "icon=ok" : "icon=skip");
+        // 汇总一行，排查时不用在几十行日志里对数
+        XposedBridge.log(TAG + "装载结果 " + VERSION + ": " + sb);
+    }
+
+    /** 一步 hook 的函数式接口，用来统一 try/catch 和汇总。 */
+    private interface HookStep {
+        void run(ClassLoader cl) throws Throwable;
+    }
+
+    /** 跑一步 hook：失败只记一行日志，不影响后面的步骤；返回值给汇总行用。 */
+    private boolean runHook(String name, ClassLoader cl, HookStep step) {
+        try {
+            step.run(cl);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hook" + name + " failed: " + t);
+            return false;
+        }
+    }
+
+    /**
+     * 当前是否开启 Dock 触点光效。
+     *
+     * 300ms 节流地重读一次 Settings：设置页改了开关，不用重启桌面就能即时生效。
+     */
+    private static boolean dockGlowOn() {
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sGlowCheckedAt > 300L) {
+            sGlowCheckedAt = now;
+            try {
+                if (sApp == null) {
+                    final Class<?> at = Class.forName("android.app.ActivityThread");
+                    sApp = (android.app.Application) at.getMethod("currentApplication").invoke(null);
+                }
+                if (sApp != null) {
+                    sDockGlowOn = android.provider.Settings.System.getInt(
+                            sApp.getContentResolver(), Cfg.K_DOCK_GLOW, Cfg.DEF_DOCK_GLOW) == 1;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return sDockGlowOn;
+    }
+
+    private static boolean blurOn() {
+        return ensureLoaded() && sBlur;
+    }
+
+    // ==================== 悬浮 / 常驻 ====================
+
+    /**
+     * 当前生效的「任务栏显示方式」：1 = 悬浮，0 = 常驻，-1 = 不知道（跟随 ROM）。
+     *
+     * 取值顺序：模块自己的设置 → 系统残留的 `enable_launcher_tools_transient_entry`。
+     * 后者是 17.5.5 里唯一还在的官方键（Pad 设置页不显示，但值仍在），
+     * 模块没设置过时跟随它，避免把用户之前在别处设过的值盖掉。
+     *
+     * 500ms 节流；值一变就顺手推给任务栏状态机。
+     */
+    private static int transientMode() {
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sTransientModeAt > 500L) {
+            sTransientModeAt = now;
+            try {
+                if (sApp == null) {
+                    try {
+                        sApp = (android.app.Application) XposedHelpers.callStaticMethod(
+                                XposedHelpers.findClass("android.app.ActivityThread", null),
+                                "currentApplication");
+                    } catch (Throwable ignored) { }
+                }
+                if (sApp != null) {
+                    final android.content.ContentResolver cr = sApp.getContentResolver();
+                    int m = readInt(cr, Cfg.K_TRANSIENT);
+                    if (m != Cfg.TRANSIENT_FLOATING && m != Cfg.TRANSIENT_PERSISTENT) {
+                        m = readInt(cr, Cfg.K_ROM_TRANSIENT);
+                    }
+                    if (m != Cfg.TRANSIENT_FLOATING && m != Cfg.TRANSIENT_PERSISTENT) {
+                        m = Cfg.TRANSIENT_UNSET;
+                    }
+                    if (m != sTransientMode) {
+                        sTransientMode = m;
+                        pushStashState();
+                    }
+                } else {
+                    // 读不到就下次再试，别把「读失败」缓存 500ms
+                    sTransientModeAt = 0L;
+                }
+            } catch (Throwable t) {
+                sTransientModeAt = 0L;
+            }
+        }
+        return sTransientMode;
+    }
+
+    /** 依次在 System / Secure / Global 里找一个整数值，都没有就返回 -1。 */
+    private static int readInt(android.content.ContentResolver cr, String key) {
+        try {
+            return Settings.System.getInt(cr, key);
+        } catch (Throwable ignored) { }
+        try {
+            return Settings.Secure.getInt(cr, key);
+        } catch (Throwable ignored) { }
+        try {
+            return Settings.Global.getInt(cr, key);
+        } catch (Throwable ignored) { }
+        return Cfg.TRANSIENT_UNSET;
+    }
+
+    /**
+     * 切回「悬浮」时，用状态机当前的 flags 重新 apply 一次，恢复原版的自动收起。
+     *
+     * 常驻方向不在这里做任何事：常驻布局由 `DisplayController.isTransientTaskbar`
+     * 返回 false 决定，收起/展开全交给桌面自己（这样输入法、沉浸才会正常让位）。
+     */
+    private static void pushStashState() {
+        final Object holder = sStashHolder;
+        if (holder == null) return;
+        if (sTransientMode == Cfg.TRANSIENT_PERSISTENT) return; // 常驻：不干预状态机，交给 flag 白名单
+        try {
+            final Object ctl = XposedHelpers.getObjectField(holder, "this$0");
+            final long flags = XposedHelpers.getLongField(ctl, "mState");
+            XposedHelpers.callMethod(holder, "setState", 0f, flags, 0L, Boolean.TRUE);
+            XposedBridge.log(TAG + "显示方式 -> 悬浮（自动收起）");
+        } catch (Throwable t) {
+            logOnce("stash_push", "推送显示方式失败: " + t);
+        }
+    }
+
+    private static void logOnce(String key, String msg) {
+        synchronized (sLogged) {
+            if (!sLogged.add(key)) return;
+        }
+        XposedBridge.log(TAG + msg);
+    }
+
+    /** 上一次看到的收起状态位图；只在变化时打一行，避免每帧刷屏。 */
+    private static volatile long sLastStashFlags = Long.MIN_VALUE;
+
+    private static void logStashFlags(Object o) {
+        if (!(o instanceof Long)) return;
+        final long f = (Long) o;
+        if (f == sLastStashFlags) return;
+        sLastStashFlags = f;
+        XposedBridge.log(TAG + "stash flags=" + f + " (" + Long.toBinaryString(f) + ")");
+    }
+
+    /** 悬浮/常驻读取日志：桌面读这个值的次数不少，按 1 秒节流，避免刷屏。 */
+    private static void logTransient(String what) {
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sTransientLogAt < 1000L) return;
+        sTransientLogAt = now;
+        XposedBridge.log(TAG + "isTaskbarTransientState: " + what);
+    }
+
+    /** 前若干次读取原样打出来，用来确认建任务栏那一刻模块值是否已就绪。 */
+    private static final java.util.concurrent.atomic.AtomicInteger sTransientCalls =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static void logTransientCall(int mine, boolean result) {
+        final int n = sTransientCalls.incrementAndGet();
+        if (n > 8) return;
+        XposedBridge.log(TAG + "isTransientState#" + n + " mine=" + mine
+                + " -> " + result + (mine < 0 ? "（模块值未就绪，走 ROM）" : ""));
+    }
+
+    private static String name(Object o) {
+        return o == null ? "null" : o.getClass().getName();
+    }
+
+    // ==================== 跨版本兼容小工具 ====================
+
+    /**
+     * 按候选名依次找类，返回第一个能加载的。
+     *
+     * 桌面每次大版本更新都会重命名或混淆一部分类（17.5.4 把
+     * `com.android.common.util.ScreenUtils` 整个混淆成了 `wn9`），
+     * 所以目标类一律走候选列表，别写死一个名字。
+     */
+    private static Class<?> findFirstClass(ClassLoader cl, String... names) {
+        for (String n : names) {
+            try {
+                return XposedHelpers.findClass(n, cl);
+            } catch (Throwable ignored) {
+                // 试下一个候选
+            }
+        }
+        return null;
+    }
+
+    /** 同上，找不到只记一条日志并返回 null（给「缺了也不该让整组 hook 挂掉」的可选项用）。 */
+    private static Class<?> findOptional(ClassLoader cl, String what, String... names) {
+        Class<?> c = findFirstClass(cl, names);
+        if (c == null) {
+            StringBuilder sb = new StringBuilder();
+            for (String n : names) {
+                if (sb.length() > 0) sb.append(" / ");
+                sb.append(n);
+            }
+            XposedBridge.log(TAG + "skip " + what + "（这个版本没有：" + sb + "）");
+        }
+        return c;
+    }
+
+    /** 在类上 hook 第一个存在的方法名，返回挂上的个数（方法名同样可能随版本变）。 */
+    private static int hookFirstMethod(Class<?> cls, String[] names, XC_MethodHook cb) {
+        if (cls == null) return 0;
+        for (String n : names) {
+            int c = XposedBridge.hookAllMethods(cls, n, cb).size();
+            if (c > 0) return c;
+        }
+        return 0;
+    }
+
+    // ==================== 桌面底栏模糊背景 ====================
+
+    private static boolean inDockBg() {
+        return Boolean.TRUE.equals(sInDockBg.get());
+    }
+
+    /** 进入「底栏背景」流程：这期间放行几个原本只对折叠屏 / 平板成立的判断。 */
+    private static Boolean enterDock(boolean on) {
+        Boolean prev = sInDockBg.get();
+        sInDockBg.set(on);
+        return prev;
+    }
+
+    private static void exitDock(Boolean prev) {
+        if (prev == null) sInDockBg.remove();
+        else sInDockBg.set(prev);
+    }
+
+    private static Object field(Object o, String n) {
+        try {
+            return XposedHelpers.getObjectField(o, n);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static boolean boolField(Object o, String n) {
+        try {
+            return XposedHelpers.getBooleanField(o, n);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static int intField(Object o, String n, int def) {
+        try {
+            return XposedHelpers.getIntField(o, n);
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static void setBoolField(Object o, String n, boolean v) {
+        try {
+            XposedHelpers.setBooleanField(o, n, v);
+        } catch (Throwable t) {
+            logOnce("set_" + n, "dock: set " + n + " failed: " + t);
+        }
+    }
+
+    /**
+     * 按「方法名 + 参数个数」找静态方法再调用。
+     * ColorOS 里同一个名字常有多个重载（BlurBaseFactory.prepareBlurBase 就有两个），
+     * 用 XposedHelpers 按类型匹配容易 NoSuchMethodError，这里逐个试，谁不报错就用谁。
+     */
+    private static Object callStaticLoose(Class<?> c, String method, Object... args) {
+        for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+            if (!m.getName().equals(method) || m.getParameterCount() != args.length) continue;
+            try {
+                m.setAccessible(true);
+                Object r = m.invoke(null, args);
+                if (r != null) return r;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 给桌面首页底部那条图标栏（OplusHotseat 的 docker 背景）加上和 Pad 一样的毛玻璃。
+     *
+     * 原版在手机上有四道拦截（按执行顺序）：
+     * 0. OplusHotseat.onDraw：只有 AppFeatureUtils.isFoldScreen() 为 true 才会调 updateDockerBgIfNecessary()。
+     *    手机不是折叠屏 → 这个方法在手机上永远不执行，背景自然永远不会被创建。
+     *    （这才是 1.6 / 1.7 完全没效果的根因：之前一直在改它下面的判断，入口根本没进来。）
+     * 1. updateDockerBgIfNecessary()：只有 ScreenUtils.isFoldScreenExpanded() 为 true 才保留背景，
+     *    否则把 mDockerBackgroundDrawable 置空、setBackground(null)。
+     * 2. setDockerBackground()：只有 OplusBlurProperties.isSupportNewBlur(ctx) 为 true 才走模糊分支，
+     *    否则用 ExpandUtils.getHotseatNormalBgDrawable 的纯色图。
+     * 3. mBackgroundVisible 恒为 false，setDockerBackground 末尾会把 drawable 的 alpha 设成 0，
+     *    onDraw 里 alpha == 0 直接跳过绘制 —— 于是「有 drawable 但看不见」。
+     *
+     * 所以这里不再去改入口判断（isFoldScreen 是全局的，改成 true 会把桌面当折叠屏，布局会乱），
+     * 而是在 onDraw 之前自己把 updateDockerBgIfNecessary() 调一次，其余判断用 ThreadLocal 限定放行。
+     */
+    private void hookDockBlur(ClassLoader cl) {
+        final Class<?> seat = XposedHelpers.findClass("com.android.launcher3.OplusHotseat", cl);
+        // 17.5.4 起 ScreenUtils 被混淆成 wn9（类里还留着 "ScreenUtils" 字符串常量），
+        // 判断折叠屏展开的方法也从 isFoldScreenExpanded 变成了 j()。
+        // 17.5.5 又把类名换成了 bo9（方法还是 j）——这类混淆名每个版本都会变，只能往候选里加。
+        final Class<?> screenUtils = findOptional(cl, "dock 折叠屏判断",
+                "com.android.common.util.ScreenUtils", "wn9", "bo9");
+        final Class<?> propsCompanion = XposedHelpers.findClass(
+                "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
+        final Class<?> propsClass = XposedHelpers.findClass(
+                "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties", cl);
+
+        // 拦截 2：让底栏走模糊分支（只影响底栏流程，不去动全局的 system_material_blur_enable）
+        XC_MethodReplacement yesInDock = new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                if (blurOn() && inDockBg()) {
+                    logOnce("force_" + p.method.getName(), "dock: " + p.method.getName() + " -> true (forced)");
+                    return Boolean.TRUE;
+                }
+                return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+            }
+        };
+        int n1 = XposedBridge.hookAllMethods(propsCompanion, "isSupportNewBlur", yesInDock).size();
+        // 拦截 1：让"折叠屏展开"这个判断在底栏流程里放行，否则背景会被直接删掉
+        int n2 = hookFirstMethod(screenUtils, new String[]{"isFoldScreenExpanded", "j"}, yesInDock);
+
+        // 注意：`setBlurParams(int,int,int,int)` 的四个参数是
+        // (blendMode, blendColor, mixColor, 未使用)，**没有模糊半径**。
+        // 早期版本误把第 3 个参数当半径替换，实际改的是混合色 —— 一启用就把颜色写坏、背景变脏。
+        // 模糊强度是 com.oplus.posteffect 的 OplusBlurParam 决定的系统级参数，桌面没有暴露按视图调节的入口，
+        // 所以这里不做任何替换（1.27 起）。
+        int n3 = 0;
+
+        // 桌面自己的流程跑完后：保证背景可见（alpha 不是 0），并把 Dock 圆角改掉
+        XC_MethodHook afterBuild = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                Object prop = field(p.thisObject, "mBlurProp");
+                if (prop != null) sDockBlurProp = prop;
+                if (blurOn()) forceDockAlpha(p.thisObject);
+                applyDockRadius(prop, p.thisObject, true);
+            }
+        };
+        int n4 = XposedBridge.hookAllMethods(seat, "setDockerBackground", afterBuild).size();
+        int n5 = XposedBridge.hookAllMethods(seat, "updateBlurParams", afterBuild).size();
+
+        // Dock 圆角的纯色分支：setDockerBackground 会用
+        // ExpandUtils.getHotseatNormalBgDrawable(ctx, height / 2f) 建一个胶囊，第 2 个参数就是圆角半径。
+        int n7 = 0;
+        try {
+            Class<?> eu = XposedHelpers.findClass("com.android.launcher3.hotseat.expand.ExpandUtils", cl);
+            n7 = XposedBridge.hookAllMethods(eu, "getHotseatNormalBgDrawable", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!ensureLoaded() || !sRadiusDockOn || p.args == null) return;
+                    if (!(p.args.length > 1) || !(p.args[0] instanceof Context)) return;
+                    if (!(p.args[1] instanceof Float)) return;
+                    // 原版传的就是「高度 / 2」，按百分比取其中一部分（100% = 胶囊）
+                    float cap = (Float) p.args[1];
+                    p.args[1] = Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), cap * 2f);
+                    logOnce("dockRadiusSolid", "dock: solid bg radius -> " + p.args[1] + "px (cap " + cap + ")");
+                }
+            }).size();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "dock radius (solid) hook failed: " + t);
+        }
+
+        // 拦截 0：入口。onDraw 里原本只有折叠屏才会调 updateDockerBgIfNecessary，这里替它调。
+        // onDraw 不一定每帧都跑（ViewGroup 没背景时会被 WILL_NOT_DRAW 跳过），
+        // 所以 dispatchDraw 也挂一份作为入口，两边共用同一份节流逻辑。
+        XC_MethodHook drawHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                if (!blurOn()) return;
+                dockDrawTick(p.thisObject);
+            }
+        };
+        int n6 = XposedBridge.hookAllMethods(seat, "onDraw", drawHook).size()
+                + XposedBridge.hookAllMethods(seat, "dispatchDraw", drawHook).size();
+
+        // 构造后先把"可见"打开，并打一条汇总日志，方便一次日志定位到底卡在哪一步
+        XposedBridge.hookAllConstructors(seat, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                final Object self = p.thisObject;
+                // 触点光效：和模糊/圆角开关无关，装上就一直生效
+                if (self instanceof android.view.View) installDockGlow((android.view.View) self);
+                if (!blurOn()) return;
+                setBoolField(self, "mBackgroundVisible", true);
+                try {
+                    // 让 onDraw 一定会被调用（否则上面那个入口可能永远不触发）
+                    ((android.view.View) self).setWillNotDraw(false);
+                } catch (Throwable t) {
+                    logOnce("willNotDraw", "dock: setWillNotDraw failed: " + t);
+                }
+                logOnce("seatCtor", "dock: OplusHotseat constructed");
+                ((android.view.View) self).postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        dumpDockState(self);
+                    }
+                }, 3000);
+            }
+        });
+
+        XposedBridge.log(TAG + "hooked dock blur (isSupportNewBlur=" + n1 + ", isFoldScreenExpanded=" + n2
+                + ", setBlurParams=" + n3 + ", setDockerBackground=" + n4
+                + ", updateBlurParams=" + n5 + ", onDraw=" + n6
+                + ", getHotseatNormalBgDrawable=" + n7 + ")");
+    }
+
+    /**
+     * 把 Dock 栏（桌面首页底部图标栏）的背景裁成标准圆角（AOSP 圆弧）。
+     *
+     * 两个前提：
+     * 1. 圆弧圆角半径几何上限就是「高度 / 2」（这台机器 Dock 高约 80dp → 40dp），再大就是胶囊、不再变化。
+     *    所以超过一半的部分要靠**自己裁切**：角长可以超过高度一半，两端随半径增大逐渐收窄。
+     * 2. 这台机器上底栏背景是 `RenderEffectDrawable`，里面是一个**带 backdrop RenderEffect 的 RenderNode**
+     *    —— 它采样「自己背后」的内容来模糊。**绝对不能套 saveLayer**：图层里背后什么都没有，
+     *    模糊会直接变空（1.14 就是这么把整个背景搞没的）。
+     *    正确做法是给那个 RenderNode 设 outline，让它在合成时裁成我们的形状，不额外开图层。
+     *
+     * 拿不到 RenderNode（比如纯色背景）时退回老办法：直接把圆角交给桌面，并夹到「高度 / 2」。
+     */
+    private static void applyDockRadius(Object prop, Object seat, boolean fromBuild) {
+        if (!ensureLoaded() || !sRadiusDockOn) return;
+        try {
+            Object raw = field(seat, "mDockerBackgroundDrawable");
+            if (!(raw instanceof android.graphics.drawable.Drawable)) return;
+            final android.graphics.drawable.Drawable d = (android.graphics.drawable.Drawable) raw;
+            final float dp = Cfg.clampRadius(sRadiusDock);
+            final Object node = field(d, "mBlurNode");
+
+            if (node instanceof android.graphics.RenderNode) {
+                // 桌面自己的圆角归零，形状完全交给 outline
+                if (fromBuild && prop != null) forceDockRadiusZero(prop, d);
+                applyNodeOutline((android.graphics.RenderNode) node, d, dp);
+                return;
+            }
+
+            // 没有 RenderNode：直接把圆角写给 drawable 自己，夹到高度一半
+            Object rawTarget = field(seat, "mShortcutsAndWidgets");
+            float h = rawTarget instanceof android.view.View ? ((android.view.View) rawTarget).getHeight() : 0f;
+            if (h <= 0f) return;
+            final int px = Math.round(Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), h));
+
+            // 同一个 drawable 且半径没变才跳过。注意必须比较实例：
+            // 桌面会重建 LayerBlurDrawable，只比 px 的话新实例永远拿不到圆角（17.3.12 的坑）。
+            final android.graphics.drawable.Drawable last =
+                    sLastRadiusDrawable == null ? null : sLastRadiusDrawable.get();
+            if (last == d && px == sLastFallbackRadiusPx) {
+                // 同一个实例、同一个半径：还要确认桌面没把 mRadius 改回去（状态切换时会重置）
+                Object cur = field(d, "mRadius");
+                if (!(cur instanceof Number)
+                        || Math.abs(((Number) cur).floatValue() - px) < 1f) {
+                    return;
+                }
+            }
+
+            // 17.3.12 起圆角的真正入口在 drawable 上：
+            //   LayerBlurDrawable.setCornerRadius(float radius, boolean isFolder, ItemInfo)
+            // 它内部会更新 mBlurDrawable（un.d）和 mDefaultDrawable 两层。
+            // 老版本没有这个方法，退回 OplusBlurProperties.setBlurCornerRadius。
+            boolean ok = callIfPresent(d, "setCornerRadius", (float) px, false, null);
+            String via = "drawable.setCornerRadius";
+            if (!ok) {
+                ok = callIfPresent(prop, "setBlurCornerRadius", (float) px, false, null, true);
+                via = "prop.setBlurCornerRadius";
+            }
+            if (ok) {
+                sLastFallbackRadiusPx = px;
+                sLastRadiusDrawable = new java.lang.ref.WeakReference<>(d);
+            }
+            logOnce("dockRadiusFallback", "dock: corner radius " + (int) dp + "dp -> " + px
+                    + "px (no RenderNode, via=" + (ok ? via : "none") + ")");
+        } catch (Throwable t) {
+            logOnce("dockRadiusFail", "dock: dock radius failed: " + t);
+        }
+    }
+
+    /**
+     * 调用一个「返回 void」的方法，并报告是否真的调到了。
+     *
+     * <p>{@link #callLoose} 对 void 方法永远返回 null，分不清「调用成功」和「没找到方法」，
+     * 而圆角这条路径恰恰需要知道到底有没有生效（17.3.12 上曾经静默失败过）。
+     */
+    private static boolean callIfPresent(Object target, String method, Object... args) {
+        if (target == null) return false;
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (!m.getName().equals(method) || m.getParameterCount() != args.length) continue;
+                Object[] conv = coerce(m.getParameterTypes(), args);
+                if (conv == null) continue;
+                try {
+                    m.setAccessible(true);
+                    m.invoke(target, conv);
+                    return true;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 把桌面自己那层圆角彻底压成 0。
+     *
+     * 只调 `setBlurCornerRadius(0f, …)` 不一定够：这个 drawable 是 `RenderEffectDrawable`，
+     * 圆角既存在 `mRadius`（DirtyValue）里、也会同步到 `mDefaultDrawable`，
+     * 真正画出来的又是 `com.oplus.posteffect` 那套参数。所以三处一起写，再手动触发一次参数刷新，
+     * 最后把写完之后的值读回来打进日志 —— 一眼就能看出到底有没有生效。
+     */
+    private static void forceDockRadiusZero(Object prop, android.graphics.drawable.Drawable d) {
+        try {
+            callLoose(prop, "setBlurCornerRadius", 0f, false, null, true);
+            Object rv = field(d, "mRadius");
+            if (rv != null) callLoose(rv, "set", 0f);
+            Object def = field(d, "mDefaultDrawable");
+            if (def != null) callLoose(def, "setCornerRadius", 0f);
+
+            // 关键：模糊层是 com.oplus.posteffect 的 shader 画的，形状由 CornerType 决定，
+            // 半径只是「圆角有多大」。半径 0 仍然是「圆角为 0 的圆角矩形」，不是直角。
+            // CornerType 的取值是 NONE / FULL / CONIC / G2，只有 NONE 才是真的直角。
+            Object corner = field(d, "mCornerType");
+            Object none = null;
+            Class<?> ctCls = XposedHelpers.findClassIfExists("com.oplus.posteffect.params.CornerType", sLoader);
+            if (ctCls != null) {
+                try {
+                    none = XposedHelpers.getStaticObjectField(ctCls, "a"); // CornerType.NONE
+                } catch (Throwable ignored) { }
+            }
+            if (corner != null && none != null) callLoose(corner, "set", none);
+            Object weight = field(d, "mCornerWeight");
+            if (weight != null) callLoose(weight, "set", 0f);
+
+            callLoose(d, "refreshEffectDrawableParam");
+            logOnce("dockRadiusZero", "dock: radius->0 " + name(d)
+                    + " mRadius=" + (rv == null ? null : field(rv, "value"))
+                    + " cornerType=" + (corner == null ? null : field(corner, "value"))
+                    + " type=" + intField(d, "type", -1));
+        } catch (Throwable t) {
+            logOnce("dockRadiusZeroFail", "dock: force radius 0 failed: " + t);
+        }
+    }
+
+    /** 上次设到 RenderNode 上的形状参数，值没变就不重复设置。 */
+    private static volatile String sLastNodeShape = "";
+    /** 走「交给桌面圆角」兜底时上次设的 px，避免每帧重建路径。 */
+    private static volatile int sLastFallbackRadiusPx = -1;
+
+    /**
+     * 上一次设过圆角的 drawable 实例（弱引用）。
+     *
+     * <p>桌面会重建 {@code LayerBlurDrawable}，新实例的圆角是默认值。
+     * 只比较半径 px 的话，重建后就再也不会重设，表现为「圆角时好时坏 / 完全不生效」。
+     */
+    private static volatile java.lang.ref.WeakReference<android.graphics.drawable.Drawable>
+            sLastRadiusDrawable;
+
+    // ---------------- Dock 触点光效 ----------------
+
+    private static final java.util.WeakHashMap<Object, DockGlow> sGlowMap = new java.util.WeakHashMap<>();
+    private static volatile boolean sGlowHooked;
+    /** `mDockerBackgroundDrawable` 的字段句柄：光斑要按**背景自己的 bounds** 裁剪，而不是 View 的。 */
+    private static java.lang.reflect.Field sDockBgField;
+    /** Dock 触点光效开关（默认开）。 */
+    private static volatile boolean sDockGlowOn = true;
+    /** 上次从 Settings 重读的时间，用来做节流（让开关切换后无需重启桌面）。 */
+    private static volatile long sGlowCheckedAt;
+    private static android.app.Application sApp;
+
+    /**
+     * 给 Dock 装触点光效。
+     *
+     * 做法：把光斑画在 Hotseat 的 **foreground** 上（`View.setForeground` 会在子 View 之后绘制，
+     * 所以光在图标之上），触点位置通过 hook `ViewGroup.dispatchTouchEvent` 拿到。
+     * 只观察不拦截，Dock 自己的点击/长按/拖拽完全不受影响。
+     */
+    private static void installDockGlow(final android.view.View seat) {
+        if (seat == null) return;
+        try {
+            synchronized (sGlowMap) {
+                if (sGlowMap.containsKey(seat)) return;
+                final float density = seat.getResources().getDisplayMetrics().density;
+                if (sDockBgField == null) {
+                    for (Class<?> c = seat.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                        try {
+                            java.lang.reflect.Field f = c.getDeclaredField("mDockerBackgroundDrawable");
+                            f.setAccessible(true);
+                            sDockBgField = f;
+                            break;
+                        } catch (NoSuchFieldException ignored) {
+                        }
+                    }
+                }
+                final DockGlow glow = new DockGlow(seat, 96f * density);
+                sGlowMap.put(seat, glow);
+                seat.setForeground(glow);
+            }
+            if (!sGlowHooked) {
+                sGlowHooked = true;
+                final java.lang.reflect.Method m = android.view.ViewGroup.class
+                        .getDeclaredMethod("dispatchTouchEvent", android.view.MotionEvent.class);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        DockGlow g;
+                        synchronized (sGlowMap) {
+                            g = sGlowMap.get(p.thisObject);
+                        }
+                        if (g != null && p.args.length == 1
+                                && p.args[0] instanceof android.view.MotionEvent) {
+                            g.onTouch((android.view.MotionEvent) p.args[0]);
+                        }
+                    }
+                });
+            }
+            logOnce("dockGlow", "dock: touch glow installed");
+        } catch (Throwable t) {
+            logOnce("dockGlowFail", "dock: touch glow failed: " + t);
+        }
+    }
+
+    /** 光斑裁剪路径缓存（尺寸/圆角没变就不重建）。 */
+    private static final android.graphics.Path sGlowClipPath = new android.graphics.Path();
+    private static final android.graphics.RectF sGlowClipRect = new android.graphics.RectF();
+    private static String sGlowClipKey = "";
+
+    private static android.graphics.Path glowClip(android.graphics.Rect b, float r) {
+        final String key = b.left + "," + b.top + "," + b.right + "," + b.bottom + "@" + (int) r;
+        if (!key.equals(sGlowClipKey)) {
+            sGlowClipRect.set(b.left, b.top, b.right, b.bottom);
+            buildRoundRect(sGlowClipPath, sGlowClipRect, r);
+            sGlowClipKey = key;
+        }
+        return sGlowClipPath;
+    }
+
+    /** 触点光斑：白色径向渐变，按下渐亮、松手渐隐，跟着手指走。 */
+    private static final class DockGlow extends android.graphics.drawable.Drawable implements Runnable {
+        private static final int PEAK_ALPHA = 72;   // 0..255，峰值不透明度约 28%
+        private final android.view.View host;
+        private final float radius;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private float cx = -1f, cy = -1f;
+        private float level;        // 0..1，用于淡入淡出
+        private boolean pressed;
+
+        DockGlow(android.view.View host, float radius) {
+            this.host = host;
+            this.radius = radius;
+            // 着色器固定在原点，绘制时 translate 到触点，避免每次移动都重建 shader
+            paint.setShader(new android.graphics.RadialGradient(0f, 0f, radius,
+                    new int[]{0xFFFFFFFF, 0x55FFFFFF, 0x00FFFFFF},
+                    new float[]{0f, 0.45f, 1f},
+                    android.graphics.Shader.TileMode.CLAMP));
+            paint.setAlpha(0);
+        }
+
+        void onTouch(android.view.MotionEvent e) {
+            if (!dockGlowOn()) {
+                // 开关关掉了：如果正在亮着就让它淡出
+                if (pressed || level > 0f) {
+                    pressed = false;
+                    host.removeCallbacks(this);
+                    host.post(this);
+                }
+                return;
+            }
+            final int a = e.getActionMasked();
+            if (a == android.view.MotionEvent.ACTION_DOWN
+                    || a == android.view.MotionEvent.ACTION_MOVE) {
+                cx = e.getX();
+                cy = e.getY();
+                pressed = true;
+                host.removeCallbacks(this);
+                host.post(this);
+            } else if (a == android.view.MotionEvent.ACTION_UP
+                    || a == android.view.MotionEvent.ACTION_CANCEL) {
+                pressed = false;
+                host.removeCallbacks(this);
+                host.post(this);
+            }
+        }
+
+        @Override
+        public void run() {
+            final float target = pressed ? 1f : 0f;
+            level += (target - level) * 0.25f;          // 约 6~8 帧到位
+            if (Math.abs(target - level) < 0.03f) level = target;
+            paint.setAlpha((int) (PEAK_ALPHA * level));
+            invalidateSelf();
+            if (level != target) host.postDelayed(this, 16L);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            if (!sDockGlowOn || level <= 0.02f || cx < 0f) return;
+            // 裁剪用**背景 drawable 自己的 bounds**：View 往往比胶囊大（有内边距），
+            // 按 View 裁剪会让光斑在左右两端露出直角/多出一圈，看起来像“异常图层”。
+            android.graphics.Rect b = null;
+            try {
+                if (sDockBgField != null) {
+                    final Object d = sDockBgField.get(host);
+                    if (d instanceof android.graphics.drawable.Drawable) {
+                        final android.graphics.Rect bb = ((android.graphics.drawable.Drawable) d).getBounds();
+                        if (bb != null && bb.width() > 0 && bb.height() > 0) b = bb;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final int vw = host.getWidth();
+            final int vh = host.getHeight();
+            if (vw <= 0 || vh <= 0) return;
+            if (b == null) b = new android.graphics.Rect(0, 0, vw, vh);
+            // 背景 drawable 的 bounds 可能挂在子 View 上（坐标系和 Hotseat 不同），
+            // 直接拿来当裁剪区会左右错位。这里**按尺寸在 View 里居中**重建矩形，
+            // 保证裁剪区永远左右对称、和胶囊同宽同高。
+            final int bw = b.width();
+            final int bh = b.height();
+            final int left = (vw - bw) / 2;
+            final int top = (vh - bh) / 2;
+            b = new android.graphics.Rect(left, top, left + bw, top + bh);
+            final float r = sRadiusDockOn
+                    ? Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), bh)
+                    : bh / 2f;
+            logOnce("dockGlowRect",
+                    "dock glow clip: view=" + vw + "x" + vh + " bg=" + bw + "x" + bh
+                            + " -> " + b.left + "," + b.top + "," + b.right + "," + b.bottom
+                            + " r=" + (int) r);
+            canvas.save();
+            canvas.clipPath(glowClip(b, r));
+            canvas.translate(cx, cy);
+            canvas.drawCircle(0f, 0f, radius, paint);
+            canvas.restore();
+        }
+
+        @Override public void setAlpha(int alpha) { }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    /** 给底栏背景的 RenderNode 设圆角 outline（不额外开图层，backdrop 模糊照常工作）。 */
+    private static void applyNodeOutline(android.graphics.RenderNode node,
+                                        android.graphics.drawable.Drawable d, float dp) {
+        Object ob = field(d, "mOriginBounds");
+        android.graphics.Rect b = ob instanceof android.graphics.Rect
+                ? (android.graphics.Rect) ob : d.getBounds();
+        final int w = b.width(), h = b.height();
+        if (w <= 0 || h <= 0) return;
+        final String key = ((int) dp) + ":" + w + "x" + h;
+        if (key.equals(sLastNodeShape)) return;
+        try {
+            // 百分比 → 半径 px：100% 就是高度一半（两端半圆的胶囊）
+            float px = Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), h);
+            android.graphics.Path path = new android.graphics.Path();
+            buildRoundRect(path, new android.graphics.RectF(0, 0, w, h), px);
+            android.graphics.Outline outline = new android.graphics.Outline();
+            outline.setPath(path);
+            node.setOutline(outline);
+            node.setClipToOutline(true);
+            sLastNodeShape = key;
+            logOnce("dockRadius", "dock: render-node outline " + (int) dp + "dp on " + w + "x" + h);
+        } catch (Throwable t) {
+            logOnce("dockRadiusNodeFail", "dock: render-node outline failed: " + t);
+        }
+    }
+
+    /**
+     * 生成圆角矩形路径 —— 轮廓按 AOSP 的胶囊/圆角来，只把「肩部」的曲率做成缓入。
+     *
+     * 纯圆弧（`Path.addRoundRect`）在直边切进圆弧的位置曲率从 0 突跳到 1/r，
+     * 大圆角时那个切点很硬；这里每角改用一段三次贝塞尔：
+     *
+     * - 控制点都落在**直边的切线**上，所以曲线两端的曲率都是 0，和直边天然接上，没有突变；
+     * - 角的长度**严格等于半径**（`a = min(R, w/2, h/2)`），绝不像上一版那样乘 1.2 去拉长 ——
+     *   拉长会让水平方向比垂直方向铺得更开，100% 时两端就被拉成蛋形、显得尖。
+     * - 控制距离取 `0.6a`（圆弧是 `0.5523a`）：比圆弧稍微鼓一点，中间曲率略高、
+     *   两端曲率为 0，整体轮廓仍是标准胶囊，但过渡是缓的。
+     *
+     * R = 高度一半时 a = h/2，两端自然收成半圆胶囊，和系统原生观感一致。
+     */
+    private static void buildRoundRect(android.graphics.Path path, android.graphics.RectF r, float radiusPx) {
+        path.reset();
+        final float w = r.width(), h = r.height();
+        if (w <= 0 || h <= 0) return;
+        if (radiusPx < 1f) {
+            path.addRect(r, android.graphics.Path.Direction.CW);
+            return;
+        }
+        // 三个上限一起夹：半径、半宽、半高，保证角在任何尺寸下都不会被拉伸
+        final float a = Math.min(radiusPx, Math.min(w, h) / 2f);
+        final float d = a * 0.6f;
+        final float l = r.left, t = r.top, rr = r.right, b = r.bottom;
+
+        path.moveTo(l + a, t);
+        path.lineTo(rr - a, t);
+        path.cubicTo(rr - a + d, t, rr, t + a - d, rr, t + a);   // 右上
+        path.lineTo(rr, b - a);
+        path.cubicTo(rr, b - a + d, rr - a + d, b, rr - a, b);   // 右下
+        path.lineTo(l + a, b);
+        path.cubicTo(l + a - d, b, l, b - a + d, l, b - a);      // 左下
+        path.lineTo(l, t + a);
+        path.cubicTo(l, t + a - d, l + a - d, t, l + a, t);      // 左上
+        path.close();
+    }
+
+
+    /**
+     * 按「方法名 + 参数个数」找实例方法再调用（含父类），避免重载 / 空参数导致的 NoSuchMethodError。
+     */
+    private static Object callLoose(Object target, String method, Object... args) {
+        if (target == null) return null;
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (!m.getName().equals(method) || m.getParameterCount() != args.length) continue;
+                Object[] conv = coerce(m.getParameterTypes(), args);
+                if (conv == null) continue;
+                try {
+                    m.setAccessible(true);
+                    return m.invoke(target, conv);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按方法的声明参数类型把实参转好再反射调用。
+     *
+     * 这一步很关键：`setBlurCornerRadius(float, boolean, ItemInfo, boolean)` 的第一个参数是 **float**，
+     * 如果直接传 Integer，`Method.invoke` 会抛 IllegalArgumentException，
+     * 而我们又用 catch 吞掉了异常 —— 结果就是「调了但没生效」，排查起来极其隐蔽（1.20 及以前就是这样）。
+     */
+    private static Object[] coerce(Class<?>[] types, Object[] args) {
+        Object[] out = new Object[args.length];
+        for (int i = 0; i < args.length; i++) {
+            Class<?> t = types[i];
+            Object a = args[i];
+            if (a == null) {
+                if (t.isPrimitive()) return null;
+                out[i] = null;
+            } else if (t.isInstance(a)) {
+                out[i] = a;
+            } else if (t == float.class && a instanceof Number) {
+                out[i] = ((Number) a).floatValue();
+            } else if (t == double.class && a instanceof Number) {
+                out[i] = ((Number) a).doubleValue();
+            } else if (t == int.class && a instanceof Number) {
+                out[i] = ((Number) a).intValue();
+            } else if (t == long.class && a instanceof Number) {
+                out[i] = ((Number) a).longValue();
+            } else if (t == boolean.class && a instanceof Boolean) {
+                out[i] = a;
+            } else {
+                return null;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 每次绘制前跑一遍：保证底栏背景「存在且可见」。
+     * 有 drawable 就只补 alpha；没有就（节流后）替桌面调一次 updateDockerBgIfNecessary，
+     * 还建不出来才走兜底。
+     */
+    private static void dockDrawTick(Object self) {
+        try {
+            setBoolField(self, "mBackgroundVisible", true);
+            if (field(self, "mDockerBackgroundDrawable") != null) {
+                forceDockAlpha(self);
+                // 背景已经建好了：这里补一次圆角（构造时高度可能还是 0，那一次会跳过）
+                applyDockRadius(field(self, "mBlurProp"), self, false);
+                return;
+            }
+            // 桌面还没建出背景。setDockerBackground 里会 new Canvas / Paint / RectF，
+            // 不能每帧都试，这里按 200ms 一次、最多 30 次（约 6 秒）节流。
+            long now = android.os.SystemClock.uptimeMillis();
+            if (sBuildAttempts >= 30 || now - sLastBuildAt < 200) {
+                fallbackDockBackground(self);
+                return;
+            }
+            sLastBuildAt = now;
+            sBuildAttempts++;
+            final Boolean prev = enterDock(true);
+            try {
+                XposedHelpers.callMethod(self, "updateDockerBgIfNecessary");
+                logOnce("callU", "dock: updateDockerBgIfNecessary called (from draw)");
+            } finally {
+                exitDock(prev);
+            }
+            if (field(self, "mDockerBackgroundDrawable") == null) {
+                fallbackDockBackground(self);
+            } else {
+                forceDockAlpha(self);
+            }
+        } catch (Throwable t) {
+            logOnce("onDrawFail", "dock: draw tick failed: " + t);
+        }
+    }
+
+    /** 一条日志说明底栏背景现在的状态：有没有 drawable、alpha 多少、有几个图标、模糊控制器是什么。 */
+    private static void dumpDockState(Object seat) {
+        try {
+            Object d = field(seat, "mDockerBackgroundDrawable");
+            int alpha = d instanceof android.graphics.drawable.Drawable
+                    ? ((android.graphics.drawable.Drawable) d).getAlpha() : -1;
+            Object raw = field(seat, "mShortcutsAndWidgets");
+            android.view.ViewGroup target = raw instanceof android.view.ViewGroup
+                    ? (android.view.ViewGroup) raw : null;
+            XposedBridge.log(TAG + "dock summary: drawable=" + name(d) + " alpha=" + alpha
+                    + " visible=" + boolField(seat, "mBackgroundVisible")
+                    + " children=" + (target == null ? -1 : target.getChildCount())
+                    + " size=" + (target == null ? "-" : target.getWidth() + "x" + target.getHeight())
+                    + " blurProp=" + name(field(seat, "mBlurProp"))
+                    + " attempts=" + sBuildAttempts
+                    + " fallbacks=" + sFallbackCount);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "dock summary failed: " + t);
+        }
+    }
+
+    /** 把底栏背景的 alpha 拉满（原版手机上是 0，所以有 drawable 也看不见）。 */
+    private static void forceDockAlpha(Object seat) {
+        Object d = field(seat, "mDockerBackgroundDrawable");
+        if (!(d instanceof android.graphics.drawable.Drawable)) return;
+        try {
+            android.graphics.drawable.Drawable dd = (android.graphics.drawable.Drawable) d;
+            int a = dd.getAlpha();
+            if (a == 255) return;
+            dd.setAlpha(255);
+            ((android.view.View) seat).invalidate();
+            logOnce("alpha", "dock: alpha forced 255 (was " + a + ")");
+        } catch (Throwable t) {
+            logOnce("alphaFail", "dock: force alpha failed: " + t);
+        }
+    }
+
+    /**
+     * 桌面自己没建出 drawable 时的兜底（只在 mDockerBackgroundDrawable 为空时调用，有节流）。
+     * 注意：兜底只设 View 的背景，不写 mDockerBackgroundDrawable —— 否则桌面会认为背景已存在，
+     * 以后即使条件具备也不会再自己建模糊背景了。
+     */
+    private static void fallbackDockBackground(Object seat) {
+        final ClassLoader cl = sLoader;
+        if (cl == null) return;
+        Object raw = field(seat, "mShortcutsAndWidgets");
+        android.view.ViewGroup target = raw instanceof android.view.ViewGroup
+                ? (android.view.ViewGroup) raw : null;
+        if (target == null) {
+            logOnce("noTarget", "dock: mShortcutsAndWidgets is null");
+            return;
+        }
+        if (target.getChildCount() == 0 || target.getWidth() <= 0 || target.getHeight() <= 0) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastFallbackAt < 400 || sFallbackCount >= 20) return;
+        sLastFallbackAt = now;
+        sFallbackCount++;
+        android.content.Context ctx = target.getContext();
+
+        // 1) 直接调桌面自己的 prepareBlur（1.5 在任务栏上验证过能成功）
+        try {
+            Class<?> companion = XposedHelpers.findClass(
+                    "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
+            Object props = callStaticLoose(companion, "prepareBlur", target, ctx, false, false, 4, false);
+            if (props != null) {
+                android.graphics.drawable.Drawable bg = target.getBackground();
+                if (bg != null) {
+                    bg.setAlpha(255);
+                    logOnce("ownBlur", "dock: own blur attached, bg=" + name(bg));
+                    return;
+                }
+            }
+            logOnce("ownBlurNull", "dock: prepareBlur returned null or set no background");
+        } catch (Throwable t) {
+            logOnce("ownBlurErr", "dock: prepareBlur failed: " + t);
+        }
+
+        // 2) 桌面自己的纯色 docker 背景（折叠屏展开时用的就是它）
+        try {
+            Class<?> eu = XposedHelpers.findClass("com.android.launcher3.hotseat.expand.ExpandUtils", cl);
+            Object d = callStaticLoose(eu, "getHotseatNormalBgDrawable", ctx, target.getHeight() / 2f);
+            if (d instanceof android.graphics.drawable.Drawable) {
+                android.graphics.drawable.Drawable dd = (android.graphics.drawable.Drawable) d;
+                dd.setAlpha(255);
+                target.setBackground(dd);
+                logOnce("solid", "dock: fallback to getHotseatNormalBgDrawable " + name(dd));
+                return;
+            }
+            logOnce("solidNull", "dock: getHotseatNormalBgDrawable returned null");
+        } catch (Throwable t) {
+            logOnce("solidErr", "dock: getHotseatNormalBgDrawable failed: " + t);
+        }
+
+        // 3) 最后兜底：半透明胶囊，保证一定有可见背景（圆弧半径夹到高度一半）
+        try {
+            android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+            g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            g.setColor(0x40FFFFFF);
+            float hh = target.getHeight();
+            float want = sRadiusDockOn
+                    ? Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), hh)
+                    : 28f * ctx.getResources().getDisplayMetrics().density;
+            g.setCornerRadius(Math.min(want, hh / 2f));
+            target.setBackground(g);
+            logOnce("plain", "dock: fallback to plain translucent capsule");
+        } catch (Throwable t) {
+            logOnce("plainErr", "dock: plain capsule failed: " + t);
+        }
+    }
+
+    // ==================== 隐藏手势指示条 ====================
+
+    private static boolean hideHandle() {
+        return ensureLoaded() && sHideHandle;
+    }
+
+    /**
+     * 隐藏手势指示条。全面屏手势下，任务栏在应用里画的那条底部小横条是 StashedHandleView，
+     * 它的颜色全部经过 updateHandleColor(ZZZ) 设置（背景色 = 横条本身）。
+     * 开启后把背景色固定为透明：看不见，但视图仍在，手势、动画、窗口高度等逻辑完全不受影响。
+     */
+    private void hookHideHandle(ClassLoader cl) {
+        Class<?> hv = XposedHelpers.findClass("com.android.launcher3.taskbar.StashedHandleView", cl);
+        XposedBridge.hookAllMethods(hv, "updateHandleColor", new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                if (!hideHandle()) {
+                    return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                }
+                ((android.view.View) p.thisObject).setBackgroundColor(android.graphics.Color.TRANSPARENT);
+                return null;
+            }
+        });
+        XposedBridge.hookAllConstructors(hv, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (hideHandle()) {
+                    ((android.view.View) p.thisObject).setBackgroundColor(android.graphics.Color.TRANSPARENT);
+                }
+            }
+        });
+        XposedBridge.log(TAG + "hooked stashed handle (gesture bar)");
+    }
+
+    // ==================== 桌面图标刷新 ====================
+
+    /** 读「桌面图标刷新令牌」；拿不到 Context 时返回 -1。 */
+    private static int iconRefreshToken() {
+        try {
+            if (sApp == null) {
+                final Class<?> at = Class.forName("android.app.ActivityThread");
+                sApp = (android.app.Application) at.getMethod("currentApplication").invoke(null);
+            }
+            if (sApp == null) return -1;
+            return android.provider.Settings.System.getInt(
+                    sApp.getContentResolver(), Cfg.K_ICON_REFRESH, 0);
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * 隐藏 / 恢复桌面图标后，让桌面自己重载一遍。
+     *
+     * 为什么需要：`setComponentEnabledSetting` 改了 alias 的启用状态后，系统会发 PACKAGE_CHANGED，
+     * 但 ColorOS 桌面并不跟着刷新（实测图标不出现也不消失），必须自己推。
+     *
+     * 做法：设置页只把 [Cfg.K_ICON_REFRESH] 这个令牌 +1，桌面进程在 `Launcher.onResume` 里比对，
+     * 变了就调 `LauncherModel.forceReload()` —— 全程在桌面进程内完成，
+     * **不用 root、也不用杀掉桌面进程**（比 `am force-stop` 温和得多）。
+     *
+     * 时机：用户从设置页回到桌面那一刻重载，正好是能看见图标的时候。
+     */
+    private void hookIconRefresh(ClassLoader cl) {
+        Class<?> launcher = XposedHelpers.findClass("com.android.launcher3.Launcher", cl);
+        XposedBridge.hookAllMethods(launcher, "onResume", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                try {
+                    final int token = iconRefreshToken();
+                    if (token < 0) return;
+                    // 第一次只记录：进程刚起来时本来就加载的是最新状态，不必重载
+                    if (sIconRefreshSeen < 0) {
+                        sIconRefreshSeen = token;
+                        return;
+                    }
+                    if (token == sIconRefreshSeen) return;
+                    sIconRefreshSeen = token;
+
+                    Object model = XposedHelpers.callMethod(p.thisObject, "getModel");
+                    if (model == null) return;
+                    XposedHelpers.callMethod(model, "forceReload");
+                    XposedBridge.log(TAG + "launcher icons refreshed (token=" + token + ")");
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "icon refresh failed: " + t);
+                }
+            }
+        });
+        XposedBridge.log(TAG + "hooked launcher icon refresh");
+    }
+
+    private static boolean forcePhone() {
+        return ensureLoaded() && sForcePhone;
+    }
+
+    /**
+     * 手机强制开启任务栏。原版在手机上有三道拦截：
+     * 1. AppFeatureUtils.isTaskbarSupport / FeatureOption.getSIsSupportTaskBar：机型是否支持任务栏（决定是否创建 TaskbarManager）。
+     * 2. TaskbarProfile$Companion.isSmallScreenForTaskbar：小屏（手机）不显示任务栏。
+     * 3. DeviceProfileExtOplusImpl.isTaskbarPresent：手机的 DeviceProfile 扩展恒返回 false，
+     *    这里改成与平板实现一致：「任务栏总开关已开 且 未处于省电模式」。
+     */
+    private void hookPhoneForce(ClassLoader cl) {
+        XC_MethodReplacement forceTrue = new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                if (forcePhone()) return Boolean.TRUE;
+                return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+            }
+        };
+        XC_MethodReplacement forceFalse = new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                if (forcePhone()) return Boolean.FALSE;
+                return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+            }
+        };
+        // 17.5.4 起这两个类整包被裁掉/混淆，找不到就跳过；
+        // 真正的主闸门是下面的 TaskbarProfile.isSmallScreenForTaskbar 和
+        // DeviceProfileExtOplusImpl.isTaskbarPresent，那两个还在。
+        Class<?> appFeature = findOptional(cl, "机型是否支持任务栏",
+                "com.android.common.util.AppFeatureUtils");
+        if (appFeature != null) {
+            XposedBridge.hookAllMethods(appFeature, "isTaskbarSupport", forceTrue);
+        }
+        Class<?> featureOption = findOptional(cl, "任务栏机型开关",
+                "com.android.common.config.FeatureOption");
+        if (featureOption != null) {
+            XposedBridge.hookAllMethods(featureOption, "getSIsSupportTaskBar", forceTrue);
+        }
+        XposedBridge.hookAllMethods(XposedHelpers.findClass(
+                "com.android.launcher3.taskbar.TaskbarProfile$Companion", cl),
+                "isSmallScreenForTaskbar", forceFalse);
+
+        final Class<?> cfgCompanion = XposedHelpers.findClass(
+                "com.android.launcher3.taskbar.TaskbarSettingsConfig$Companion", cl);
+        final Class<?> powerSave = XposedHelpers.findClassIfExists(
+                "com.android.launcher.powersave.a", cl);
+        XposedBridge.hookAllMethods(XposedHelpers.findClass(
+                "com.android.launcher3.DeviceProfileExtOplusImpl", cl), "isTaskbarPresent",
+                new XC_MethodReplacement() {
+                    @Override
+                    protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                        if (!forcePhone()) {
+                            return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                        }
+                        // 替换逻辑抛异常会直接传进桌面进程，这里必须自己兜底
+                        try {
+                            Context ctx = (Context) p.args[0];
+                            Object cfg = XposedHelpers.callStaticMethod(cfgCompanion, "get", ctx);
+                            boolean on = (Boolean) XposedHelpers.callMethod(cfg, "isTaskbarSettingEnable");
+                            boolean saving = false;
+                            try {
+                                if (powerSave != null) {
+                                    Object ps = XposedHelpers.callStaticMethod(powerSave, "g", ctx);
+                                    saving = XposedHelpers.getBooleanField(ps, "d");
+                                }
+                            } catch (Throwable ignored) { }
+                            return on && !saving;
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + "isTaskbarPresent fallback: " + t);
+                            return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                        }
+                    }
+                });
+        XposedBridge.log(TAG + "hooked phone force-enable");
+    }
+
+    /** 从 Settings.System 读取模块设置页写入的配置；Application 还没创建时返回 false，下次再试。 */
+    private static boolean ensureLoaded() {
+        if (sLoaded) return true;
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            android.app.Application app = (android.app.Application)
+                    at.getMethod("currentApplication").invoke(null);
+            if (app == null) return false;
+            sApp = app;
+            android.content.ContentResolver cr = app.getContentResolver();
+            sEnabled = android.provider.Settings.System.getInt(cr, Cfg.K_ENABLED, 0) == 1;
+            final boolean forcePhone =
+                    android.provider.Settings.System.getInt(cr, Cfg.K_FORCE_PHONE, 0) == 1;
+            sForcePhone = forcePhone;
+            sHideHandle = android.provider.Settings.System.getInt(cr, Cfg.K_HIDE_HANDLE, 0) == 1;
+            // 模糊 / 圆角都以「手机强制开启任务栏」为前提 —— 设置页里它们挂在这个根开关下（关闭时置灰），
+            // 这里同步成「根开关没开就一律不生效」，避免 UI 显示灰色但效果还在跑。
+            final boolean blurRaw =
+                    android.provider.Settings.System.getInt(cr, Cfg.K_BLUR, 0) == 1;
+            sBlur = forcePhone && blurRaw;
+            sBlurDepth = Cfg.clampBlur(android.provider.Settings.System.getInt(
+                    cr, Cfg.K_BLUR_DEPTH, Cfg.DEF_BLUR_DEPTH));
+            sHeight = Cfg.clamp(android.provider.Settings.System.getInt(cr, Cfg.K_HEIGHT, Cfg.DEF_HEIGHT));
+            sIcon = Cfg.clamp(android.provider.Settings.System.getInt(cr, Cfg.K_ICON, Cfg.DEF_ICON));
+            sTouch = Cfg.clamp(android.provider.Settings.System.getInt(cr, Cfg.K_TOUCH, Cfg.DEF_TOUCH));
+            sDockGlowOn = android.provider.Settings.System.getInt(
+                    cr, Cfg.K_DOCK_GLOW, Cfg.DEF_DOCK_GLOW) == 1;
+            final boolean radiusRaw =
+                    android.provider.Settings.System.getInt(cr, Cfg.K_RADIUS_DOCK_ON, 0) == 1;
+            sRadiusDockOn = forcePhone && radiusRaw;
+            sRadiusDock = Cfg.clampRadius(android.provider.Settings.System.getInt(
+                    cr, Cfg.K_RADIUS_DOCK, Cfg.DEF_RADIUS_DOCK));
+            sLoaded = true;
+            XposedBridge.log(TAG + "config enabled=" + sEnabled + " forcePhone=" + sForcePhone + " hideHandle=" + sHideHandle
+                    + " blur=" + sBlur + "(raw " + blurRaw + ")" + " blurDepth=" + sBlurDepth
+                    + " h=" + sHeight + " icon=" + sIcon + " touch=" + sTouch
+                    + " radiusDock=" + (sRadiusDockOn ? sRadiusDock + "dp" : "original")
+                    + "(raw " + radiusRaw + ")");
+            // 这两项在设置页里挂在「手机强制开任务栏」下面（根开关没开时置灰），
+            // 所以配置里即使存着 1 也不会生效。日志里说清楚，免得当成 bug 查。
+            if (!forcePhone && (blurRaw || radiusRaw)) {
+                XposedBridge.log(TAG + "模糊/圆角已保存为开启，但根开关「手机强制开任务栏」没开 —— 按设计不生效");
+            }
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "load config failed: " + t);
+            return false;
+        }
+    }
+
+    /**
+     * 自定义常驻任务栏尺寸。桌面里 TaskBarParam(j4.o) / TaskbarUtils 都通过
+     * Resources.getDimension* 读取这几个 dimen，所以在资源读取处直接替换为设置页里的 dp 值。
+     */
+    private void hookSize(ClassLoader cl) {
+        final HashMap<Integer, Integer> map = new HashMap<>();
+        // 老版本（17.3.x / 17.3.12）能直接读到 R$dimen 的静态字段；
+        // 17.5.4 起 R8 把 R 类内联掉了，com.android.launcher3.R$dimen 整个类消失，
+        // 只能改成运行时按资源名解析 ID（资源名本身还在，见 resources.arsc）。
+        Class<?> rDimen = XposedHelpers.findClassIfExists("com.android.launcher3.R$dimen", cl);
+        if (rDimen != null) {
+            putIds(map, rDimen, N_HEIGHT, T_HEIGHT);
+            putIds(map, rDimen, N_ICON, T_ICON);
+            putIds(map, rDimen, N_TOUCH, T_TOUCH);
+        }
+        final boolean lazy = map.isEmpty();
+        if (lazy) {
+            XposedBridge.log(TAG + "R$dimen 不可用，改为运行时解析资源名");
+        }
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (p.args.length != 1 || !(p.args[0] instanceof Integer)) return;
+                final Resources res = (Resources) p.thisObject;
+                HashMap<Integer, Integer> ids = idMap(lazy, map, res);
+                if (ids == null) return;
+                Integer type = ids.get(p.args[0]);
+                if (type == null || !ensureLoaded() || !sEnabled) return;
+                // 配置值等于「默认值」时一律不动，直接让系统用自己的资源。
+                // 44 / 26 / 42 是按桌面 17.3.11 反汇编出来的原版值；换到别的版本
+                // （实测 17.3.12）原版值可能已经变了，此时强行写回旧值会和 ROM 自己的
+                // DeviceProfile 常量不一致，任务栏反复重新布局 → 渲染线程拿不到缓冲区
+                // → 输入超时 ANR（日志里表现为 VRI[Taskbar]: handleResized abandoned!）。
+                final int dp = overrideDp(type);
+                if (dp < 0) return;
+                float px = dp * res.getDisplayMetrics().density;
+                Object r = p.getResult();
+                if (r instanceof Float) {
+                    p.setResult(px);
+                    logApplied(type, dp, Math.round(px), "Resources." + p.method.getName());
+                } else if (r instanceof Integer) {
+                    boolean offset = "getDimensionPixelOffset".equals(p.method.getName());
+                    int v = offset ? (int) px : Math.max(1, Math.round(px));
+                    p.setResult(v);
+                    logApplied(type, dp, v, "Resources." + p.method.getName());
+                }
+            }
+        };
+        XposedBridge.hookAllMethods(Resources.class, "getDimensionPixelSize", h);
+        XposedBridge.hookAllMethods(Resources.class, "getDimensionPixelOffset", h);
+        XposedBridge.hookAllMethods(Resources.class, "getDimension", h);
+
+        // 17.5.x 起桌面读任务栏尺寸走的是 com.android.launcher3.ResourceUtils.getDimensionPx(ctx, id, dpi)：
+        //   TaskbarUtils.getTaskbarHeightPx() -> ResourceUtils.getDimensionPx()
+        // 它内部虽然也调 Resources.getDimensionPixelSize，但会再按「原始密度」缩放一次。
+        // 直接接管这个入口更准，也不受那条缩放的干扰；找不到就只靠上面的 Resources hook。
+        Class<?> resUtils = findOptional(cl, "尺寸读取入口", "com.android.launcher3.ResourceUtils");
+        if (resUtils != null) {
+            java.util.Set<XC_MethodHook.Unhook> unhooks = XposedBridge.hookAllMethods(
+                    resUtils, "getDimensionPx", new XC_MethodReplacement() {
+                @Override
+                protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                    try {
+                        if (p.args.length == 3 && p.args[0] instanceof Context && p.args[1] instanceof Integer) {
+                            final Resources r = ((Context) p.args[0]).getResources();
+                            HashMap<Integer, Integer> ids = idMap(lazy, map, r);
+                            if (ids != null) {
+                                Integer type = ids.get(p.args[1]);
+                                if (type != null && ensureLoaded() && sEnabled) {
+                                    final int dp = overrideDp(type);
+                                    if (dp >= 0) {
+                                        int px = Math.max(1, Math.round(dp * r.getDisplayMetrics().density));
+                                        logApplied(type, dp, px, "ResourceUtils.getDimensionPx");
+                                        return px;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "getDimensionPx fallback: " + t);
+                    }
+                    return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                }
+            });
+            XposedBridge.log(TAG + "hooked ResourceUtils.getDimensionPx=" + unhooks.size());
+        }
+        // 这里还没读过配置（第一次 getDimension 才懒加载），所以不能拿 sHeight 判断有没有开启自定义；
+        // 真正的「是否生效」看后面 apply 那几条日志。
+        XposedBridge.log(TAG + "hooked taskbar size, ids=" + (lazy ? "(lazy)" : map.keySet()));
+    }
+
+    /**
+     * 配置里这一项要覆盖成多少 dp；等于默认值（= 不覆盖）时返回 -1。
+     *
+     * 单独抽出来，是因为 Resources 和 ResourceUtils 两个入口都要用同一套判断。
+     */
+    private static int overrideDp(int type) {
+        final int dp = type == T_HEIGHT ? sHeight : type == T_ICON ? sIcon : sTouch;
+        final int def = type == T_HEIGHT ? Cfg.DEF_HEIGHT
+                : type == T_ICON ? Cfg.DEF_ICON : Cfg.DEF_TOUCH;
+        return dp == def ? -1 : dp;
+    }
+
+    /** 三种尺寸各记一次「真的改写了」，用来确认 hook 命中；不刷屏。 */
+    private static void logApplied(int type, int dp, int px, String via) {
+        logOnce("apply" + type, "size 生效: "
+                + (type == T_HEIGHT ? "高度" : type == T_ICON ? "图标" : "触控区")
+                + " " + dp + "dp -> " + px + "px (" + via + ")");
+    }
+
+    /**
+     * dimen ID 表：老版本直接用 R$dimen 读到的固定表，新版本第一次用的时候按资源名懒解析。
+     *
+     * 返回 null 表示还没解析出来（调用方直接放行，下次换个 Resources 再试）。
+     */
+    private static HashMap<Integer, Integer> idMap(boolean lazy, HashMap<Integer, Integer> fixed, Resources res) {
+        if (!lazy) return fixed;
+        HashMap<Integer, Integer> ids = sLazyDimenIds;
+        if (ids != null) return ids;
+        // 拿到的 Resources 可能不是桌面的（getDimension* 是全局 hook）。
+        // 每次失败都重试的话，getIdentifier 会被每帧调用几千次，所以节流到 500ms 一次。
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sDimenResolveAt < 500L) return null;
+        sDimenResolveAt = now;
+        ids = resolveDimenIds(res);
+        if (ids == null) return null;
+        sLazyDimenIds = ids;
+        XposedBridge.log(TAG + "dimen ids resolved: " + ids.keySet());
+        return ids;
+    }
+
+    /** 懒解析出来的 dimen ID 表（R$dimen 不可用时用）。 */
+    private static volatile HashMap<Integer, Integer> sLazyDimenIds;
+    /** 上次尝试解析的时间，用来节流（失败时别每帧都 getIdentifier）。 */
+    private static volatile long sDimenResolveAt;
+
+    /**
+     * 用 Resources.getIdentifier 按名字反查资源 ID。
+     *
+     * <p>拿到的 Resources 不一定是桌面自己的（Resources.getDimension* 是全局 hook），
+     * 所以先用第一个名字探一下，取不到就返回 null，等下一次调用换一个 Resources 再试。
+     */
+    private static HashMap<Integer, Integer> resolveDimenIds(Resources res) {
+        try {
+            if (res.getIdentifier(N_HEIGHT[0], "dimen", PKG) == 0) return null;
+            HashMap<Integer, Integer> m = new HashMap<>();
+            addIds(m, res, N_HEIGHT, T_HEIGHT);
+            addIds(m, res, N_ICON, T_ICON);
+            addIds(m, res, N_TOUCH, T_TOUCH);
+            return m.isEmpty() ? null : m;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void addIds(HashMap<Integer, Integer> m, Resources res, String[] names, int type) {
+        for (String n : names) {
+            int id = res.getIdentifier(n, "dimen", PKG);
+            if (id != 0) {
+                m.put(id, type);
+            } else {
+                XposedBridge.log(TAG + "dimen not found: " + n);
+            }
+        }
+    }
+
+    private static void putIds(HashMap<Integer, Integer> map, Class<?> rDimen, String[] names, int type) {
+        for (String n : names) {
+            try {
+                map.put(XposedHelpers.getStaticIntField(rDimen, n), type);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "dimen not found: " + n);
+            }
+        }
+    }
+
+    /**
+     * 任务栏「悬浮 / 常驻」切换。
+     *
+     * 17.5.5 反汇编出来的链路（两处，都得处理）：
+     *
+     * 1. 写：设置页 → {@code setTaskbarTransientState(int)}
+     *      → {@code enableSetting("enable_launcher_tools_transient_entry", v == 1)}
+     *      → {@code Settings.System.putInt(...)}
+     *
+     * 2. 读：{@code isTaskbarTransientState()} → {@code SettingsCache.getValue(uri, 1)}
+     *      → {@code updateValue(uri, def)}：
+     *        {@code if (uri.toString().startsWith("content://settings/system"))} 读 System，
+     *        {@code else} 读 Secure。
+     *      而 transient 的 uri 是 {@code Uri.parse("enable_launcher_tools_transient_entry")}，
+     *      根本就没有 content:// 前缀 → 永远走 Secure 分支 → Secure 里没这个 key
+     *      → 永远返回默认值 1（悬浮）。
+     *
+     * 这就是「设置里切了常驻，一点反应没有」的真正原因：**写 System、读 Secure，两头不通**。
+     * 所以这里把读取源纠正回 Settings.System，与写入侧对齐。
+     */
+    private void hookConfig(ClassLoader cl) {
+        final Class<?> cfg = XposedHelpers.findClass(
+                "com.android.launcher3.taskbar.TaskbarSettingsConfig", cl);
+
+        // 读取侧纠偏：把 transient 这个 key 的读取源从 Secure 掰回 System。
+        //
+        // 注意必须挂在 getValue 上而不是 updateValue 上：getValue 会先查 mKeyCache，
+        // 命中就直接返回、根本不进 updateValue（实测就是这样——只挂 updateValue 时
+        // 一条日志都不会出现），所以只能从这里拦。
+        try {
+            final Class<?> cacheCls = XposedHelpers.findClass(
+                    "com.android.launcher3.util.SettingsCache", cl);
+            XposedBridge.hookAllMethods(cacheCls, "getValue", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    Uri uri;
+                    try {
+                        uri = (Uri) p.args[0];
+                    } catch (Throwable t) {
+                        return;
+                    }
+                    final String key = uri == null ? null : uri.getLastPathSegment();
+                    // 不是任务栏显示方式这个 key 就完全不管，让原方法照常跑（零开销）。
+                    if (!"enable_launcher_tools_transient_entry".equals(key)) return;
+                    try {
+                        final int def = (Integer) p.args[1];
+                        ContentResolver cr = (ContentResolver) XposedHelpers.getObjectField(
+                                p.thisObject, "mResolver");
+                        final int sys = Settings.System.getInt(cr, key, def);
+                        int sec;
+                        try {
+                            sec = Settings.Secure.getInt(cr, key, -1);
+                        } catch (Throwable t) {
+                            sec = -1;
+                        }
+                        final boolean b = sys == 1;
+                        final long now = android.os.SystemClock.uptimeMillis();
+                        if (now - sTransientLogAt > 1000L) {
+                            sTransientLogAt = now;
+                            XposedBridge.log(TAG + "transient getValue: System=" + sys
+                                    + " Secure=" + sec + " default=" + def
+                                    + " -> " + (b ? "悬浮" : "常驻"));
+                        }
+                        p.setResult(b);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "transient getValue 失败: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hook SettingsCache.getValue 失败: " + t);
+        }
+
+        // 原版逻辑：Pad + 手势导航（无导航栏）时，若存的值是「常驻」会被强制改写成悬浮，
+        // 并调 setTaskbarTransientState(1) 写回。整段替换掉。
+        //
+        // 但实测（17.5.5 + 手势导航）ROM 的「常驻」布局是死的：isTaskbarTransientState 返回
+        // false 之后，Taskbar 窗口照常创建、也有 surface，却一个像素都不画——手势导航下
+        // 常驻布局要靠导航栏 inset 撑开应用，而这条路径在 ColorOS 上并不存在
+        // （所以 ROM 才会在无导航栏时强写 transient）。
+        //
+        // 所以「常驻」不再走那条死路，改成：**继续用 transient 布局，但让状态机永不收起**，
+        // 见 hookPersistent。两者叠加，视觉上就是一条一直贴在底部的任务栏。
+        XposedBridge.hookAllMethods(cfg, "isTaskbarTransientState", new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                try {
+                    // 构造函数里第一次问这个值时，ActivityThread.currentApplication()
+                    // 可能还没就绪，直接抓 this 的 mContext 更稳，也能让后面所有读取都拿到。
+                    if (sApp == null) {
+                        try {
+                            Object c = XposedHelpers.getObjectField(p.thisObject, "mContext");
+                            if (c instanceof Context) {
+                                sApp = (android.app.Application) ((Context) c).getApplicationContext();
+                            }
+                        } catch (Throwable ignored) { }
+                    }
+                    final int mine = transientMode();
+                    if (mine >= 0) {
+                        final boolean floating = mine != Cfg.TRANSIENT_PERSISTENT;
+                        logTransientCall(mine, floating);
+                        logTransient("模块设置 -> " + (floating ? "悬浮" : "常驻（系统常驻布局）"));
+                        return floating;
+                    }
+                    Object cache = XposedHelpers.getObjectField(p.thisObject, "mSettingsCache");
+                    Uri uri = (Uri) XposedHelpers.getStaticObjectField(
+                            cfg, "URI_ENABLE_TASKBAR_TRANSIENT");
+                    Object v = XposedHelpers.callMethod(cache, "getValue", uri, 1);
+                    final boolean b = Boolean.TRUE.equals(v);
+                    logTransientCall(mine, b);
+                    logTransient("ROM -> " + (b ? "悬浮" : "常驻"));
+                    return v;
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "fallback to original: " + t);
+                    return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                }
+            }
+        });
+
+        // 兜底：DisplayController.isTransientTaskbar 里，若 enableTaskbarPinning() 为 false
+        // 会直接返回 true（永远悬浮），设置项根本不会被读到。17.5.5 当前是 true，
+        // 但 ROM 以后改回 false 时这里能顶住。
+        try {
+            Class<?> ff = XposedHelpers.findClass(
+                    "com.android.launcher3.config.FeatureFlags", cl);
+            XposedBridge.hookAllMethods(ff, "enableTaskbarPinning", new XC_MethodReplacement() {
+                @Override
+                protected Object replaceHookedMethod(MethodHookParam p) {
+                    return Boolean.TRUE;
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hook enableTaskbarPinning 失败: " + t);
+        }
+
+        XposedBridge.log(TAG + "hooked isTaskbarTransientState");
+    }
+
+    /**
+     * 常驻任务栏：把布局切回系统自带的 `taskbar_override`，其余交给桌面自己。
+     *
+     * 这里曾经在 `StatePropertyHolder.setState` 入口把 flags 强制置 0（「永远不收起」），
+     * 用来在**悬浮**布局下假装常驻。实测那样做的副作用很明确：输入法弹出时任务栏
+     * 收不起来，直接压在键盘最后一行按键上；沉浸全屏也压不下去。
+     *
+     * 2.85 起不再这么干——真正的常驻布局本身就会在应用里一直展开，只在输入法、
+     * 沉浸这些时机自己让位。所以这里只保留一个「记下 holder + 打 flags」的观察点，
+     * 真正的开关在 {@link #hookConfig}：让 DisplayController.isTransientTaskbar 返回 false。
+     */
+    private void hookPersistent(ClassLoader cl) {
+        final Class<?> holder = findOptional(cl, "任务栏收起状态机",
+                "com.android.launcher3.taskbar.TaskbarStashController$StatePropertyHolder");
+        if (holder == null) throw new IllegalStateException("找不到 StatePropertyHolder");
+
+        final int n = hookFirstMethod(holder, new String[]{"setState"}, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                sStashHolder = p.thisObject;
+                if (p.args == null || p.args.length != 4) return;
+                if (transientMode() != Cfg.TRANSIENT_PERSISTENT) return;
+                logStashFlags(p.args[1]);
+                // 早先这里无条件把 flags 置 0（「永远不收起」）。实测那样连输入法弹出、
+                // 沉浸全屏都收不起来——任务栏会压在键盘最后一行上。现在改成先把真实
+                // flags 打出来，按位判断后再决定放行哪些收起条件。
+            }
+        });
+        if (n == 0) throw new IllegalStateException("StatePropertyHolder 上没有 setState");
+
+        // 诊断：常驻布局下任务栏窗口到底被算成多大。
+        try {
+            final Class<?> prof = findOptional(cl, "任务栏窗口尺寸",
+                    "com.android.launcher3.taskbar.TaskbarProfile");
+            if (prof != null) {
+                XposedBridge.hookAllMethods(prof, "setWindowBounds", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            Object r = p.args[0];
+                            if (r != null) logOnce("tb_bounds", "taskbar window bounds=" + r);
+                        } catch (Throwable ignored) { }
+                    }
+                });
+            }
+        } catch (Throwable ignored) { }
+
+        // 诊断：桌面到底用了哪套布局（0x7f0d02c2=taskbar_override 常驻，0x7f0d02dc=transient）。
+        try {
+            final Class<?> tac = findOptional(cl, "任务栏上下文",
+                    "com.android.launcher3.taskbar.TaskbarActivityContext");
+            if (tac != null) {
+                XposedBridge.hookAllConstructors(tac, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            final int layout = XposedHelpers.getIntField(
+                                    p.thisObject, "currentTaskbarLayout");
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("currentTaskbarLayout=0x").append(Integer.toHexString(layout))
+                                    .append(" (").append(layout == 0x7f0d02c2 ? "常驻" : "悬浮").append(")");
+                            sb.append(" isTransientTaskbarLayout=")
+                                    .append(XposedHelpers.callMethod(p.thisObject, "isTransientTaskbarLayout"));
+                            for (String f : new String[]{"mIsTransientTaskbar", "mIsPinnedTaskbar",
+                                    "mTaskbarHeight", "mTransientTaskbarHeight"}) {
+                                try {
+                                    sb.append(' ').append(f).append('=')
+                                            .append(XposedHelpers.getObjectField(p.thisObject, f));
+                                } catch (Throwable ignored) { }
+                            }
+                            XposedBridge.log(TAG + sb);
+                        } catch (Throwable ignored) { }
+                    }
+                });
+            }
+        } catch (Throwable ignored) { }
+
+        // 关键：布局到底按哪套建，最终由 DisplayController.isTransientTaskbar 决定。
+        //
+        // 之前只改了 TaskbarSettingsConfig.isTaskbarTransientState（返回 false），
+        // 但 17.5.5 的 DisplayController 根本不问那个方法——它自己按
+        // 「手势导航 + 是否固定」算，17.5.5 上算出来永远是 true，
+        // 所以日志里始终是 currentTaskbarLayout=0x7f0d02dc（transient_taskbar_override），
+        // 设置里的「常驻」自然一点效果都没有。这里直接把结果接管掉。
+        try {
+            final Class<?> dc = findOptional(cl, "显示控制器",
+                    "com.android.launcher3.util.DisplayController");
+            if (dc != null) {
+                XposedBridge.hookAllMethods(dc, "isTransientTaskbar", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        final Object orig = p.getResult();
+                        try {
+                            logOnce("dc_transient", "DisplayController.isTransientTaskbar 原值="
+                                    + orig + " navMode="
+                                    + XposedHelpers.callStaticMethod(dc, "getNavigationMode",
+                                    p.args[0]));
+                        } catch (Throwable ignored) { }
+                        final int mine = transientMode();
+                        if (mine == Cfg.TRANSIENT_UNSET) return;
+                        final boolean floating = mine != Cfg.TRANSIENT_PERSISTENT;
+                        if (!Boolean.valueOf(floating).equals(orig)) {
+                            p.setResult(floating);
+                            logOnce("dc_force_" + floating, "DisplayController.isTransientTaskbar -> "
+                                    + floating + "（模块设置强制）");
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hook isTransientTaskbar 失败: " + t);
+        }
+
+        XposedBridge.log(TAG + "hooked 常驻任务栏, setState=" + n);
+    }
+
+    /** 让 Pad 的任务栏设置页显示「任务栏显示方式」菜单。 */
+    private void hookSettingsPage(ClassLoader cl) {
+        // 17.5.4 把这一页从 Fragment 改成了 LauncherTaskbarSettingActivity + 混淆 fragment，
+        // 原来的 mTaskbarTransientSwitch / initPreference 都没了，暂时不做接管（只影响
+        // 「Pad 设置里那个菜单是否出现」，不影响任何实际功能）。
+        Class<?> frag = findOptional(cl, "任务栏设置页菜单",
+                "com.android.launcher.settings.LauncherTaskbarSettingFragment");
+        if (frag == null) return;
+        XC_MethodHook show = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                try {
+                    Object pref = XposedHelpers.getObjectField(p.thisObject, "mTaskbarTransientSwitch");
+                    if (pref != null) XposedHelpers.callMethod(pref, "setVisible", true);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "show menu failed: " + t);
+                }
+            }
+        };
+        XposedBridge.hookAllMethods(frag, "initPreference", show);
+        XposedBridge.hookAllMethods(frag, "updateTaskbarTransientState", show);
+        XposedBridge.log(TAG + "hooked settings fragment");
+    }
+}
