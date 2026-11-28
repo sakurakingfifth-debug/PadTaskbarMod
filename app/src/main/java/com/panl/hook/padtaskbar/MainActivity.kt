@@ -30,6 +30,8 @@ class MainActivity : ComponentActivity() {
         ui = UiState()
         readSettings()
         ui.version = versionText()
+        ui.currentVersion = currentVersionName()
+        ui.updateSummary = getString(R.string.update_summary_idle, ui.currentVersion)
         ui.page = savedInstanceState?.getInt(STATE_PAGE, 0) ?: 0
         refreshStatus()
 
@@ -54,6 +56,10 @@ class MainActivity : ComponentActivity() {
                 }
             }.start()
         }
+        // 关于：GitHub 直接开浏览器，「软件更新」是独立页
+        ui.onOpenGithub = { openUrl(Update.GITHUB_URL) }
+        ui.onOpenUpdate = { startActivity(Intent(this, UpdateActivity::class.java)) }
+
         ui.onReset = {
             ui.enabled = false
             ui.forcePhone = false
@@ -113,6 +119,22 @@ class MainActivity : ComponentActivity() {
         getString(R.string.version_fmt, pi.versionName, pi.longVersionCode)
     } catch (t: Throwable) {
         ""
+    }
+
+    private fun currentVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (t: Throwable) {
+        "?"
+    }
+
+    // ---------- 关于 ----------
+
+    private fun openUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (t: Throwable) {
+            ui.message = getString(R.string.toast_no_browser)
+        }
     }
 
     private fun readSettings() {

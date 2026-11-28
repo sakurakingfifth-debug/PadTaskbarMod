@@ -52,6 +52,12 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.material3.Icon
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
@@ -407,6 +413,21 @@ private fun PuiPageMore(ui: UiState, scroll: androidx.compose.foundation.ScrollS
             )
         }
 
+        PuiGroup(title = stringResource(R.string.section_about)) {
+            PuiNavRow(
+                iconRes = R.drawable.ic_github,
+                title = stringResource(R.string.github_title),
+                subtitle = stringResource(R.string.github_summary),
+                showDivider = true
+            ) { ui.onOpenGithub?.invoke() }
+            PuiNavRow(
+                iconRes = R.drawable.ic_update,
+                title = stringResource(R.string.update_page_title),
+                subtitle = ui.updateSummary,
+                showDivider = false
+            ) { ui.onOpenUpdate?.invoke() }
+        }
+
         PuiGroup(title = stringResource(R.string.section_actions)) {
             Column(
                 Modifier.padding(16.dp),
@@ -558,6 +579,88 @@ private fun PuiDivider(startIndent: Dp = 54.dp) {
         thickness = 0.8.dp,
         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
     )
+}
+
+/** 可点的一行（不是开关）：左边图标、中间标题 + 副标题、右边箭头。 */
+@Composable
+private fun PuiNavRow(
+    iconRes: Int,
+    title: String,
+    subtitle: String,
+    showDivider: Boolean,
+    onClick: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    Column {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                    onClick()
+                }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PuiNavIcon(iconRes)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            PuiChevron(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+        }
+        if (showDivider) PuiDivider()
+    }
+}
+
+/**
+ * 导航行左侧的图标。
+ *
+ * 走矢量图而不是 `PuiIcon` 的 Canvas 双色画法：GitHub 的猫头本身就是一整块实心轮廓，
+ * 拆成「主形 + 辅助形」反而认不出来。颜色仍取壁纸主色，和旁边的双色图标同一个色系。
+ */
+@Composable
+private fun PuiNavIcon(iconRes: Int) {
+    val wallpaper = LocalWallpaperAccent.current
+    val color = wallpaper.takeIf { it != Color.Unspecified } ?: MaterialTheme.colorScheme.primary
+    Icon(
+        painter = painterResource(iconRes),
+        contentDescription = null,
+        tint = color,
+        modifier = Modifier.size(24.dp)
+    )
+}
+
+/** 行尾的小箭头：一笔描边折线，圆头。 */
+@Composable
+private fun PuiChevron(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.36f, h * 0.28f)
+            lineTo(w * 0.62f, h * 0.5f)
+            lineTo(w * 0.36f, h * 0.72f)
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = w * 0.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
 }
 
 @Composable

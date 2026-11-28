@@ -98,6 +98,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -349,6 +353,18 @@ private fun PageMore(ui: UiState, scroll: ScrollState, topPad: Dp) {
             onChange = { ui.dockGlow = it },
             icon = R.drawable.ic_touch
         )
+
+        SectionHeader(stringResource(R.string.section_about))
+        NavCard(
+            icon = R.drawable.ic_github,
+            title = stringResource(R.string.github_title),
+            summary = stringResource(R.string.github_summary)
+        ) { ui.onOpenGithub?.invoke() }
+        NavCard(
+            icon = R.drawable.ic_update,
+            title = stringResource(R.string.update_page_title),
+            summary = ui.updateSummary
+        ) { ui.onOpenUpdate?.invoke() }
 
         SectionCard(title = null, summary = null) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -603,6 +619,64 @@ private fun SwitchCard(
             Spacer(Modifier.width(16.dp))
             Switch(checked = checked, onCheckedChange = onChange)
         }
+    }
+}
+
+/** 可点的一整张卡（不是开关）：图标 + 标题 + 副标题 + 右侧箭头。 */
+@Composable
+private fun NavCard(
+    icon: Int,
+    title: String,
+    summary: String,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Card(
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerHigh),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RowIcon(icon)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    summary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            NavChevron(scheme.onSurfaceVariant.copy(alpha = 0.5f))
+        }
+    }
+}
+
+/** 卡尾的小箭头：一笔描边折线，圆头。 */
+@Composable
+private fun NavChevron(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.36f, h * 0.28f)
+            lineTo(w * 0.62f, h * 0.5f)
+            lineTo(w * 0.36f, h * 0.72f)
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = w * 0.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
     }
 }
 

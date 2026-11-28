@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <!-- 检查 GitHub Release / 下载更新包 -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:icon="@mipmap/ic_launcher"
@@ -27,6 +29,13 @@
                 <data android:scheme="padtaskbar" android:host="open" />
             </intent-filter>
         </activity>
+
+        <!-- 软件更新：从设置页「关于」进入的独立页，不对外导出 -->
+        <activity
+            android:name=".UpdateActivity"
+            android:exported="false"
+            android:label="@string/update_page_title"
+            android:resizeableActivity="true" />
 
         <!--
             桌面图标挂在这个 alias 上，而不是 MainActivity 自己身上。

@@ -48,6 +48,16 @@ class UiState {
     var statusBody by mutableStateOf("")
     var version by mutableStateOf("")
 
+    /**
+     * 当前安装包的 versionName（不含「Version」前缀），用来和 Release tag 比大小。
+     * [version] 是给人看的那一行（`版本 2.87 (188)`），这个是给 [Update.isNewer] 用的。
+     */
+    var currentVersion by mutableStateOf("")
+
+    // 关于
+    /** 「软件更新」那一行的副标题：当前版本号 + 提示。真正检查在独立页里做。 */
+    var updateSummary by mutableStateOf("")
+
     // 主题风格
     var theme by mutableStateOf(AppThemeStyle.EXPRESSIVE)
 
@@ -68,4 +78,9 @@ class UiState {
     var onGrant: (() -> Unit)? = null
     /** 隐藏 / 恢复桌面图标：立即改组件启用状态，不经过「保存」。 */
     var onHideIcons: ((Boolean) -> Unit)? = null
+
+    /** 打开 GitHub 仓库。 */
+    var onOpenGithub: (() -> Unit)? = null
+    /** 打开「软件更新」独立页。 */
+    var onOpenUpdate: (() -> Unit)? = null
 }
