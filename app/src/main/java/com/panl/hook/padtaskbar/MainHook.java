@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.89 (190)";
+    private static final String VERSION = "v2.90 (191)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -135,7 +135,7 @@ public class MainHook implements IXposedHookLoadPackage {
             try {
                 if (sApp == null) {
                     final Class<?> at = Class.forName("android.app.ActivityThread");
-                    sApp = (android.app.Application) at.getMethod("currentApplication").invoke(null);
+                    sApp = (android.content.Context) at.getMethod("currentApplication").invoke(null);
                 }
                 if (sApp != null) {
                     sDockGlowOn = android.provider.Settings.System.getInt(
@@ -163,13 +163,24 @@ public class MainHook implements IXposedHookLoadPackage {
      * 500ms 节流；值一变就顺手推给任务栏状态机。
      */
     private static int transientMode() {
+        // 总开关关掉就等于模块不存在：这里返回 UNSET，下面所有
+        // isTaskbarTransientState / DisplayController.isTransientTaskbar /
+        // StatePropertyHolder.setState 的接管会一并放行给 ROM。
+        if (!ensureLoaded()) return Cfg.TRANSIENT_UNSET;
+        if (!sEnabled) {
+            if (sTransientMode != Cfg.TRANSIENT_UNSET) {
+                sTransientMode = Cfg.TRANSIENT_UNSET;
+                pushStashState();
+            }
+            return Cfg.TRANSIENT_UNSET;
+        }
         final long now = android.os.SystemClock.uptimeMillis();
         if (now - sTransientModeAt > 500L) {
             sTransientModeAt = now;
             try {
                 if (sApp == null) {
                     try {
-                        sApp = (android.app.Application) XposedHelpers.callStaticMethod(
+                        sApp = (android.content.Context) XposedHelpers.callStaticMethod(
                                 XposedHelpers.findClass("android.app.ActivityThread", null),
                                 "currentApplication");
                     } catch (Throwable ignored) { }
@@ -221,6 +232,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void pushStashState() {
         final Object holder = sStashHolder;
         if (holder == null) return;
+        // 总开关关掉后不要再去动状态机——否则「关了模块」还会继续把任务栏往悬浮/常驻推。
+        if (!sEnabled) return;
         if (sTransientMode == Cfg.TRANSIENT_PERSISTENT) return; // 常驻：不干预状态机，交给 flag 白名单
         try {
             final Object ctl = XposedHelpers.getObjectField(holder, "this$0");
@@ -265,8 +278,18 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void logTransientCall(int mine, boolean result) {
         final int n = sTransientCalls.incrementAndGet();
         if (n > 8) return;
+        final String why;
+        if (mine >= 0) {
+            why = "";
+        } else if (!sLoaded) {
+            why = "（配置未就绪，走 ROM）";
+        } else if (!sEnabled) {
+            why = "（模块总开关关闭，走 ROM）";
+        } else {
+            why = "（没有设置过显示方式，走 ROM）";
+        }
         XposedBridge.log(TAG + "isTransientState#" + n + " mine=" + mine
-                + " -> " + result + (mine < 0 ? "（模块值未就绪，走 ROM）" : ""));
+                + " -> " + result + why);
     }
 
     private static String name(Object o) {
@@ -672,7 +695,15 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean sDockGlowOn = true;
     /** 上次从 Settings 重读的时间，用来做节流（让开关切换后无需重启桌面）。 */
     private static volatile long sGlowCheckedAt;
-    private static android.app.Application sApp;
+    /**
+     * 模块配置里唯一需要的 Context（只用来拿 ContentResolver）。
+     *
+     * 这里故意收成 Context 而不是 Application：桌面在建 DeviceProfile 的那一刻
+     * （决定「有没有任务栏」）`ActivityThread.currentApplication()` 还是 null，
+     * 但调用方手里已经有 Context 了，用参数里的 Context 才能读到配置，
+     * 否则 forcePhone() 会在最关键的一次判断里返回 false，任务栏直接不创建。
+     */
+    private static android.content.Context sApp;
 
     /**
      * 给 Dock 装触点光效。
@@ -1008,6 +1039,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 一条日志说明底栏背景现在的状态：有没有 drawable、alpha 多少、有几个图标、模糊控制器是什么。 */
     private static void dumpDockState(Object seat) {
+        if (!sEnabled) return;
         try {
             Object d = field(seat, "mDockerBackgroundDrawable");
             int alpha = d instanceof android.graphics.drawable.Drawable
@@ -1157,7 +1189,7 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             if (sApp == null) {
                 final Class<?> at = Class.forName("android.app.ActivityThread");
-                sApp = (android.app.Application) at.getMethod("currentApplication").invoke(null);
+                sApp = (android.content.Context) at.getMethod("currentApplication").invoke(null);
             }
             if (sApp == null) return -1;
             return android.provider.Settings.System.getInt(
@@ -1207,8 +1239,16 @@ public class MainHook implements IXposedHookLoadPackage {
         XposedBridge.log(TAG + "hooked launcher icon refresh");
     }
 
+    /**
+     * 「手机强制开启任务栏」是否生效。
+     *
+     * 必须同时满足总开关：这是之前的一个真实事故——Pad 用户把模块总开关关掉
+     * （enabled=false）之后，这条链路没检查 sEnabled，于是
+     * isSmallScreenForTaskbar 仍被强制 false、isTaskbarPresent 仍被替换、
+     * TaskbarProfile 仍被强改，模块「关了还在动桌面」。
+     */
     private static boolean forcePhone() {
-        return ensureLoaded() && sForcePhone;
+        return ensureLoaded() && sEnabled && sForcePhone;
     }
 
     /**
@@ -1259,12 +1299,19 @@ public class MainHook implements IXposedHookLoadPackage {
                 new XC_MethodReplacement() {
                     @Override
                     protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                        // 参数就是 Context，用它加载配置：这次判断发生在 Application 之前，
+                        // 原来的 ensureLoaded() 在这里永远拿不到 Application，forcePhone() 恒 false，
+                        // 于是原样放行 ROM 的 false —— 任务栏根本不会创建（这就是「模块不生效」）。
+                        final Context ctx = (Context) p.args[0];
+                        if (!ensureLoaded(ctx)) {
+                            logOnce("present_not_ready", "isTaskbarPresent: 配置未就绪，本次按 ROM 原值");
+                            return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                        }
                         if (!forcePhone()) {
                             return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
                         }
                         // 替换逻辑抛异常会直接传进桌面进程，这里必须自己兜底
                         try {
-                            Context ctx = (Context) p.args[0];
                             Object cfg = XposedHelpers.callStaticMethod(cfgCompanion, "get", ctx);
                             boolean on = (Boolean) XposedHelpers.callMethod(cfg, "isTaskbarSettingEnable");
                             boolean saving = false;
@@ -1274,26 +1321,125 @@ public class MainHook implements IXposedHookLoadPackage {
                                     saving = XposedHelpers.getBooleanField(ps, "d");
                                 }
                             } catch (Throwable ignored) { }
-                            return on && !saving;
+                            final boolean r = on && !saving;
+                            logOnce("present_" + r + "_" + on + "_" + saving,
+                                    "isTaskbarPresent: enable=" + on + " powerSave=" + saving + " -> " + r);
+                            return r;
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + "isTaskbarPresent fallback: " + t);
                             return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
                         }
                     }
                 });
+        // 双保险：TaskbarProfile 自己还会再算一遍「有没有任务栏」
+        // （mDisplayId 不是 0/-1 时受 isSmallScreenForTaskbar、isTaskbarSettingEnable、
+        //  省电等一堆条件影响），这里在构造完成后直接把结果置 true。
+        try {
+            final Class<?> profile = findOptional(cl, "任务栏配置",
+                    "com.android.launcher3.taskbar.TaskbarProfile");
+            if (profile != null) {
+                XposedBridge.hookAllConstructors(profile, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        if (!forcePhone()) return;
+                        try {
+                            if (!XposedHelpers.getBooleanField(p.thisObject, "mIsTaskbarPresent")) {
+                                XposedHelpers.setBooleanField(p.thisObject, "mIsTaskbarPresent", true);
+                                logOnce("profile_present", "TaskbarProfile.mIsTaskbarPresent false -> true（模块强制）");
+                            }
+                        } catch (Throwable t) {
+                            logOnce("profile_present_err", "TaskbarProfile 强制失败: " + t);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "强制任务栏存在失败: " + t);
+        }
+        // 最后一环，也是最硬的一环：手机型号上 ROM 压根不会创建任务栏管理器。
+        //
+        // TouchInteractionService.onCreate 里的原始写法是：
+        //     if (wy.B1() || wy.g1()) {
+        //         if (mTaskbarManager != null) mTaskbarManager.destroy();
+        //         mTaskbarManager = new OplusTaskbarManager(this);
+        //     }
+        // 而 wy.B1()/wy.g1() 都是机型 feature（`com.android.launcher.TASKBAR_ENABLE` 一类），
+        // 在非 Pad 机型上恒 false —— 于是不管下面那些 isTaskbarPresent 怎么改，
+        // 任务栏管理器从头到尾都没被 new 出来，桌面自然看不到任务栏。
+        //
+        // 与其去猜那个被混淆成 `wy` 的 feature 类，不如直接在 onCreate 之后补建：
+        // 这跟 ROM 走进 true 分支做的两件事完全等价（destroy 掉旧的、new 一个新的）。
+        try {
+            final Class<?> tis = findFirstClass(cl,
+                    "com.android.quickstep.TouchInteractionService");
+            final Class<?> mgrCls = findOptional(cl, "任务栏管理器",
+                    "com.android.launcher3.taskbar.OplusTaskbarManager",
+                    "com.android.launcher3.taskbar.TaskbarManager");
+            if (tis == null) {
+                XposedBridge.log(TAG + "skip 任务栏管理器补建（没有 TouchInteractionService）");
+            } else if (mgrCls == null) {
+                XposedBridge.log(TAG + "skip 任务栏管理器补建（没有管理器类）");
+            } else {
+                // 字段名也是混淆的，按类型找；注意这个字段声明在父类里
+                // （`iget-object v9, Laa7;.M`），只扫本类拿不到。
+                String fld = null;
+                for (Class<?> c = tis; c != null && fld == null; c = c.getSuperclass()) {
+                    for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                        if (mgrCls.isAssignableFrom(f.getType())) { fld = f.getName(); break; }
+                    }
+                }
+                final String tbmField = fld;
+                if (tbmField == null) {
+                    XposedBridge.log(TAG + "任务栏管理器字段没找到，跳过补建");
+                } else {
+                    XposedBridge.hookAllMethods(tis, "onCreate", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam p) {
+                            if (!forcePhone()) return;
+                            try {
+                                if (XposedHelpers.getObjectField(p.thisObject, tbmField) != null) return;
+                                Object created = XposedHelpers.newInstance(mgrCls, p.thisObject);
+                                XposedHelpers.setObjectField(p.thisObject, tbmField, created);
+                                XposedBridge.log(TAG + "已补建任务栏管理器（ROM 在非 Pad 机型上不建）");
+                            } catch (Throwable t) {
+                                logOnce("tbm_create", "补建任务栏管理器失败: " + t);
+                            }
+                        }
+                    });
+                    XposedBridge.log(TAG + "hooked 任务栏管理器补建");
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "任务栏管理器补建 hook 失败: " + t);
+        }
         XposedBridge.log(TAG + "hooked phone force-enable");
     }
 
     /** 从 Settings.System 读取模块设置页写入的配置；Application 还没创建时返回 false，下次再试。 */
     private static boolean ensureLoaded() {
+        return ensureLoaded(null);
+    }
+
+    /**
+     * 从 Settings.System 读取模块设置页写入的配置。
+     *
+     * `hint` 是调用方手里现成的 Context。桌面在很早就问「有没有任务栏」
+     * （DeviceProfile 构造），那时 `ActivityThread.currentApplication()` 还是 null，
+     * 只靠它必然读不到配置；用参数里的 Context 才能让那次判断拿到真实开关值。
+     */
+    private static synchronized boolean ensureLoaded(android.content.Context hint) {
         if (sLoaded) return true;
         try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            android.app.Application app = (android.app.Application)
-                    at.getMethod("currentApplication").invoke(null);
-            if (app == null) return false;
-            sApp = app;
-            android.content.ContentResolver cr = app.getContentResolver();
+            if (sApp == null && hint != null) {
+                android.content.Context ac = hint.getApplicationContext();
+                sApp = ac != null ? ac : hint;
+            }
+            if (sApp == null) {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                sApp = (android.content.Context) at.getMethod("currentApplication").invoke(null);
+            }
+            if (sApp == null) return false;
+            android.content.ContentResolver cr = sApp.getContentResolver();
             sEnabled = android.provider.Settings.System.getInt(cr, Cfg.K_ENABLED, 0) == 1;
             final boolean forcePhone =
                     android.provider.Settings.System.getInt(cr, Cfg.K_FORCE_PHONE, 0) == 1;
@@ -1603,7 +1749,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         try {
                             Object c = XposedHelpers.getObjectField(p.thisObject, "mContext");
                             if (c instanceof Context) {
-                                sApp = (android.app.Application) ((Context) c).getApplicationContext();
+                                sApp = ((Context) c).getApplicationContext();
                             }
                         } catch (Throwable ignored) { }
                     }
@@ -1637,7 +1783,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     "com.android.launcher3.config.FeatureFlags", cl);
             XposedBridge.hookAllMethods(ff, "enableTaskbarPinning", new XC_MethodReplacement() {
                 @Override
-                protected Object replaceHookedMethod(MethodHookParam p) {
+                protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                    if (!ensureLoaded() || !sEnabled) {
+                        return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                    }
                     return Boolean.TRUE;
                 }
             });
