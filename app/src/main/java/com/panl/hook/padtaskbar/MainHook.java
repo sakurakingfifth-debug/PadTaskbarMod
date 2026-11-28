@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.88 (189)";
+    private static final String VERSION = "v2.89 (190)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
