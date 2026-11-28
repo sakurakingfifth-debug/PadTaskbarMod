@@ -1356,62 +1356,14 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "强制任务栏存在失败: " + t);
         }
-        // 最后一环，也是最硬的一环：手机型号上 ROM 压根不会创建任务栏管理器。
-        //
-        // TouchInteractionService.onCreate 里的原始写法是：
-        //     if (wy.B1() || wy.g1()) {
-        //         if (mTaskbarManager != null) mTaskbarManager.destroy();
-        //         mTaskbarManager = new OplusTaskbarManager(this);
-        //     }
-        // 而 wy.B1()/wy.g1() 都是机型 feature（`com.android.launcher.TASKBAR_ENABLE` 一类），
-        // 在非 Pad 机型上恒 false —— 于是不管下面那些 isTaskbarPresent 怎么改，
-        // 任务栏管理器从头到尾都没被 new 出来，桌面自然看不到任务栏。
-        //
-        // 与其去猜那个被混淆成 `wy` 的 feature 类，不如直接在 onCreate 之后补建：
-        // 这跟 ROM 走进 true 分支做的两件事完全等价（destroy 掉旧的、new 一个新的）。
-        try {
-            final Class<?> tis = findFirstClass(cl,
-                    "com.android.quickstep.TouchInteractionService");
-            final Class<?> mgrCls = findOptional(cl, "任务栏管理器",
-                    "com.android.launcher3.taskbar.OplusTaskbarManager",
-                    "com.android.launcher3.taskbar.TaskbarManager");
-            if (tis == null) {
-                XposedBridge.log(TAG + "skip 任务栏管理器补建（没有 TouchInteractionService）");
-            } else if (mgrCls == null) {
-                XposedBridge.log(TAG + "skip 任务栏管理器补建（没有管理器类）");
-            } else {
-                // 字段名也是混淆的，按类型找；注意这个字段声明在父类里
-                // （`iget-object v9, Laa7;.M`），只扫本类拿不到。
-                String fld = null;
-                for (Class<?> c = tis; c != null && fld == null; c = c.getSuperclass()) {
-                    for (java.lang.reflect.Field f : c.getDeclaredFields()) {
-                        if (mgrCls.isAssignableFrom(f.getType())) { fld = f.getName(); break; }
-                    }
-                }
-                final String tbmField = fld;
-                if (tbmField == null) {
-                    XposedBridge.log(TAG + "任务栏管理器字段没找到，跳过补建");
-                } else {
-                    XposedBridge.hookAllMethods(tis, "onCreate", new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam p) {
-                            if (!forcePhone()) return;
-                            try {
-                                if (XposedHelpers.getObjectField(p.thisObject, tbmField) != null) return;
-                                Object created = XposedHelpers.newInstance(mgrCls, p.thisObject);
-                                XposedHelpers.setObjectField(p.thisObject, tbmField, created);
-                                XposedBridge.log(TAG + "已补建任务栏管理器（ROM 在非 Pad 机型上不建）");
-                            } catch (Throwable t) {
-                                logOnce("tbm_create", "补建任务栏管理器失败: " + t);
-                            }
-                        }
-                    });
-                    XposedBridge.log(TAG + "hooked 任务栏管理器补建");
-                }
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "任务栏管理器补建 hook 失败: " + t);
-        }
+        // 关于「手机强制开任务栏」：桌面 17.5.4 起 ROM 把 TaskbarManager 收窄成了
+        // **副屏专用**，主屏这条路被两处硬编码掐死：
+        //   TaskbarManager.shouldCreateTaskbarForDisplay() → if (displayId == 0) return false;
+        //   TaskbarManager.initializeTaskbarForDisplay()  → if (displayId == 0) return;
+        // 也就是说不管 isTaskbarPresent / isSmallScreenForTaskbar 怎么改，主屏都不会建任务栏。
+        // 想硬来只能自己调 createTaskbarActivityContextForDisplay 再复刻建窗口、加视图、
+        // 注册 inset 那一整段，手机上极易把导航区搞坏，不再尝试。
+        // 下面这些 hook 保留着：Pad 上依然有效，只是手机机型不会有可见效果。
         XposedBridge.log(TAG + "hooked phone force-enable");
     }
 
