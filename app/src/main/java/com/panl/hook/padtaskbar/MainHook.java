@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.92 (193)";
+    private static final String VERSION = "v2.93 (194)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -117,6 +117,7 @@ public class MainHook implements IXposedHookLoadPackage {
         sb.append(runHook("Size", cl, this::hookSize) ? "size=ok " : "size=FAIL ");
         sb.append(runHook("PhoneForce", cl, this::hookPhoneForce) ? "phone=ok " : "phone=FAIL ");
         sb.append(runHook("TaskbarDiag", cl, this::hookTaskbarDiag) ? "diag=ok " : "diag=FAIL ");
+        sb.append(runHook("PhoneCreate", cl, this::hookPhoneForceCreate) ? "create=ok " : "create=FAIL ");
         sb.append(runHook("HideHandle", cl, this::hookHideHandle) ? "handle=ok " : "handle=FAIL ");
         sb.append(runHook("DockBlur", cl, this::hookDockBlur) ? "dock=ok " : "dock=FAIL ");
         sb.append(runHook("IconRefresh", cl, this::hookIconRefresh) ? "icon=ok" : "icon=skip");
@@ -1667,15 +1668,436 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "强制任务栏存在失败: " + t);
         }
-        // 关于「手机强制开任务栏」：桌面 17.5.4 起 ROM 把 TaskbarManager 收窄成了
-        // **副屏专用**，主屏这条路被两处硬编码掐死：
-        //   TaskbarManager.shouldCreateTaskbarForDisplay() → if (displayId == 0) return false;
-        //   TaskbarManager.initializeTaskbarForDisplay()  → if (displayId == 0) return;
-        // 也就是说不管 isTaskbarPresent / isSmallScreenForTaskbar 怎么改，主屏都不会建任务栏。
-        // 想硬来只能自己调 createTaskbarActivityContextForDisplay 再复刻建窗口、加视图、
-        // 注册 inset 那一整段，手机上极易把导航区搞坏，不再尝试。
-        // 下面这些 hook 保留着：Pad 上依然有效，只是手机机型不会有可见效果。
+        // 关于「手机强制开任务栏」：桌面 17.5.4 起 ROM 把任务栏收窄成了**副屏专用**，
+        // 主屏这条路被三道闸门串起来掐死（详见 hookPhoneForceCreate）。
+        // 下面这些 hook 保留着：Pad 上依然有效；手机上的「补建」放在下一个步骤里。
         XposedBridge.log(TAG + "hooked phone force-enable");
+    }
+
+    /** 收集一个类（含父类）的全部字段，按类型找 ROM 的字段比按名字稳。 */
+    private static java.util.List<java.lang.reflect.Field> allFields(Class<?> c) {
+        java.util.ArrayList<java.lang.reflect.Field> out = new java.util.ArrayList<>();
+        for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+            for (java.lang.reflect.Field f : k.getDeclaredFields()) out.add(f);
+        }
+        return out;
+    }
+
+    /**
+     * 手机主屏强行建任务栏（实验性，只跟「手机强制开启任务栏」开关走）。
+     *
+     * 反编译 17.5.5 后确认：主屏任务栏的总闸是混淆类里的 `static boolean K0`
+     * （17.5.4 = rp3，17.5.5 = gp3），值由 `uy.R1() && d01.G()` 在 <clinit> 里算一次，
+     * 手机机型恒为 false。它同时掐着两处：
+     *
+     *   ① TaskbarManager 的构造末尾 `if (!K0) return;`
+     *      → 监听器、ImeStateManage.initState()、isTaskbarSettingEnable 全都不装。
+     *   ② OplusTaskbarManager.recreateTaskbar 第一句
+     *      `if (!K0) { recreateSecondaryTaskbars(reason, animate); return; }`
+     *      → 永远只建副屏，`mTaskbarActivityContext` 一直是 null，主屏什么都不建。
+     *
+     * 注意方向：**K0 == true 才是主屏正路**。之前把它按成 false（以为 false 才走主屏）是反的，
+     * 结果被死死钉在 recreateSecondaryTaskbars 上，怎么补建都看不到任务栏。
+     *
+     * K0 非 final，且每个读点都是 sget-boolean 现读，所以反射改一次就长期有效。
+     * 打开后 recreateTaskbar 会走 0x00ec 那段主屏逻辑，用
+     * `new TaskbarActivityContext(mContext, dp, profile, navBtn, true, primaryDisplayId)` 建栏。
+     *
+     * 三道闸门里任何一道抛异常都只打日志，桌面继续按原样跑。
+     */
+    private void hookPhoneForceCreate(ClassLoader cl) {
+        final Class<?> mgr = findOptional(cl, "任务栏管理器",
+                "com.android.launcher3.taskbar.TaskbarManager");
+        if (mgr == null) return;
+
+        // ③-1：主屏也「需要建任务栏」
+        hookFirstMethod(mgr, new String[]{"shouldCreateTaskbarForDisplay"}, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                if (!forcePhone()) return;
+                try {
+                    Object d = p.args.length > 0 ? p.args[0] : null;
+                    if (d == null) return;
+                    if ((Integer) XposedHelpers.callMethod(d, "getDisplayId") == 0) {
+                        p.setResult(Boolean.TRUE);
+                        logOnce("force_should", "force: shouldCreateTaskbarForDisplay(0) -> true");
+                    }
+                } catch (Throwable ignored) { }
+            }
+        });
+
+        // initializeTaskbarForDisplay 是**副屏**专用路径（开头 `if (displayId == 0) return`，
+        // 建完只塞进 mTaskbarContexts / mDisplayContexts，永远不碰 mTaskbarActivityContext）。
+        // 曾经在这里把 Display.getDisplayId() 骗一次好让它过 guard，结果整个方法都用那个假 id，
+        // 上下文被存成 mTaskbarContexts{1=...}、mTaskbarActivityContext 仍然是 null。别再碰它。
+
+        // ③ 时机：桌面 Activity 挂上来的那一刻建栏。
+        // recreateTaskbar 里是 `if (mActivity != null) setUIController(createTaskbarUIControllerForActivity(mActivity));`，
+        // 在 Activity 之前建的话 UIController 一直是 DEFAULT，窗口建出来了却什么都不画
+        // （实测：dumpsys 里 Taskbar 窗口 shown=true，但屏幕上全透明）。
+        // setActivity 是唯一把 StatefulActivity 交给任务栏的地方，挂它最准。
+        hookFirstMethod(mgr, new String[]{"setActivity"}, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (!forcePhone()) return;
+                try {
+                    Object m = p.thisObject;
+                    if (fieldOf(m, "mTaskbarActivityContext") == null) {
+                        forceRecreate(m, "module_force_activity");
+                    } else {
+                        attachUiController(m);
+                    }
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "force: setActivity 后建栏失败: " + t);
+                }
+            }
+        });
+
+        // ④ 背景：TaskbarBackgroundRenderer 用 backgroundProgress 当透明度，手机机型上这个值
+        // 一直停在 0（ROM 认为没有常驻任务栏），于是窗口建出来了图标能看见、底色全透明，
+        // 应用内容直接透在图标底下。绘制前把它顶到 1，让它按常驻样式画底色。
+        final Class<?> bgRenderer = findOptional(cl, "任务栏背景绘制器",
+                "com.android.launcher3.taskbar.TaskbarBackgroundRenderer");
+        if (bgRenderer != null) {
+            hookFirstMethod(bgRenderer, new String[]{"draw"}, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!forcePhone()) return;
+                    Object cur = fieldOf(p.thisObject, "backgroundProgress");
+                    if (cur instanceof Float && ((Float) cur) < 1f) {
+                        setFloat(p.thisObject, "backgroundProgress", 1f);
+                        logOnce("force_bg_progress",
+                                "force: TaskbarBackgroundRenderer.backgroundProgress "
+                                        + cur + " -> 1");
+                    }
+                }
+            });
+        }
+
+        // ② 总闸：K0 必须在 OplusTaskbarManager 被 new 出来**之前**就是 true，
+        // 否则构造器末尾那段 `if (!K0) return` 会把监听器、ImeStateManage.initState() 全部跳过，
+        // 之后就算再改 K0 也只是半残。
+        final Class<?> tis = findOptional(cl, "触摸交互服务",
+                "com.android.quickstep.TouchInteractionService");
+        if (tis == null) return;
+        XposedBridge.hookAllMethods(tis, "onCreate", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                if (!forcePhone()) return;
+                ensureTaskbarFeatureOn();
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (!forcePhone()) return;
+                try {
+                    final Object svc = p.thisObject;
+                    // 注意：TaskbarManager / OplusTaskbarManager 两个类型名都以 TaskbarManager 结尾，
+                    // 服务里可能同时有两个字段。先把所有候选都看一遍，**已经有一个非空的就不再建**。
+                    java.lang.reflect.Field best = null;
+                    for (java.lang.reflect.Field f : allFields(tis)) {
+                        if (!f.getType().getName().endsWith("TaskbarManager")) continue;
+                        f.setAccessible(true);
+                        Object cur = f.get(svc);
+                        if (cur != null) {
+                            logOnce("force_has_mgr", "force: 服务里已经有任务栏管理器，跳过补建");
+                            scheduleForceRecreate(cur, "module_force_existing");
+                            return;
+                        }
+                        // 优先用更具体的那个字段落值
+                        if (best == null
+                                || f.getType().getName().endsWith("OplusTaskbarManager")) {
+                            best = f;
+                        }
+                    }
+                    if (best == null) {
+                        logOnce("force_no_slot", "force: TouchInteractionService 上找不到 TaskbarManager 字段");
+                        return;
+                    }
+                    final Class<?> otm = XposedHelpers.findClassIfExists(
+                            "com.android.launcher3.taskbar.OplusTaskbarManager", cl);
+                    if (otm == null) {
+                        logOnce("force_no_otm", "force: 这个版本没有 OplusTaskbarManager");
+                        return;
+                    }
+                    final Object inst = XposedHelpers.newInstance(otm, svc);
+                    best.set(svc, inst);
+                    XposedBridge.log(TAG + "force: 补建 OplusTaskbarManager 成功（K0 已置 true，构造器走完整路径）");
+                    scheduleForceRecreate(inst, "module_force");
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "force: 补建任务栏管理器失败: " + t);
+                }
+            }
+        });
+
+        // 诊断：看 ROM 的 recreateTaskbar 到底进没进来、走到哪一步
+        try {
+            final Class<?> otm2 = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.taskbar.OplusTaskbarManager", cl);
+            if (otm2 != null) {
+                XposedBridge.hookAllMethods(otm2, "recreateTaskbar", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        XposedBridge.log(TAG + "diag recreateTaskbar 进入 profile=" + p.args[0]
+                                + " reason=" + p.args[1] + " animate=" + p.args[2]
+                                + " K0=" + k0Value() + " unlocked="
+                                + fieldOf(p.thisObject, "mUserUnlocked"));
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        XposedBridge.log(TAG + "diag recreateTaskbar 返回 primary="
+                                + fieldOf(p.thisObject, "mTaskbarActivityContext"));
+                    }
+                });
+                Class<?> tm = XposedHelpers.findClassIfExists(
+                        "com.android.launcher3.taskbar.TaskbarManager", cl);
+                if (tm != null) {
+                    XposedBridge.hookAllMethods(tm, "recreateSecondaryTaskbars", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            XposedBridge.log(TAG + "diag recreateSecondaryTaskbars reason=" + p.args[0]);
+                        }
+                    });
+                }
+                XposedBridge.hookAllMethods(otm2, "recreateSecondaryTaskbars", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        XposedBridge.log(TAG + "diag recreateSecondaryTaskbars reason=" + p.args[0]);
+                    }
+                });
+                XposedBridge.hookAllMethods(otm2, "destroyExistingTaskbar", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        XposedBridge.log(TAG + "diag destroyExistingTaskbar reason=" + p.args[0]
+                                + " flag=" + p.args[1] + " 现有="
+                                + fieldOf(p.thisObject, "mTaskbarActivityContext"));
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "diag hook 安装失败: " + t);
+        }
+
+        XposedBridge.log(TAG + "hooked phone force-create（实验性）");
+    }
+
+    /** 补建后只排一次自动重试，避免反复初始化。 */
+    private static volatile boolean sForceScheduled;
+
+    /**
+     * recreateTaskbar 开头那道 `if (!XXX.K0) { recreateSecondaryTaskbars(); return; }` 的开关类。
+     *
+     * 混淆名每个桌面版本都不一样（17.5.4 = rp3，17.5.5 = gp3），字段名固定是 `K0`，
+     * 值在类的 <clinit> 里算一次（`uy.R1() && d01.G()`），之后只读不写、且不是 final，
+     * 所以反射改一次就长期有效。
+     *
+     * 方向容易搞反：**K0 == true 才是「本机有主屏任务栏」**。
+     * 手机上是 false，于是 recreateTaskbar 直接转去 recreateSecondaryTaskbars，
+     * 主屏那条 `new TaskbarActivityContext(...)` 的路一次都不走。
+     */
+    private static final String[] K0_HOLDERS = {"rp3", "gp3", "tp3", "fp3", "op3", "dp3"};
+
+    /** 读一下 K0 现在的真实值（诊断用）。 */
+    private static String k0Value() {
+        for (String name : K0_HOLDERS) {
+            try {
+                Class<?> c = XposedHelpers.findClassIfExists(name, sLoader);
+                if (c == null) continue;
+                java.lang.reflect.Field f = c.getDeclaredField("K0");
+                f.setAccessible(true);
+                return name + ".K0=" + f.getBoolean(null);
+            } catch (Throwable ignored) {
+            }
+        }
+        return "?";
+    }
+
+    /** 把「本机有主屏任务栏」总闸打开（K0 = true）。 */
+    private static boolean ensureTaskbarFeatureOn() {
+        for (String name : K0_HOLDERS) {
+            try {
+                Class<?> c = XposedHelpers.findClassIfExists(name, sLoader);
+                if (c == null) continue;
+                java.lang.reflect.Field f = c.getDeclaredField("K0");
+                if (f.getType() != boolean.class) continue;
+                f.setAccessible(true);
+                boolean was = f.getBoolean(null);
+                if (!was) f.setBoolean(null, true);
+                logOnce("k0_" + name, "force: " + name + ".K0 " + was + " -> "
+                        + f.getBoolean(null) + "（true 才走主屏任务栏）");
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        logOnce("force_no_k0", "force: 没找到 K0 开关类（候选 "
+                + java.util.Arrays.toString(K0_HOLDERS) + "）");
+        return false;
+    }
+
+    /**
+     * ROM 自己会在桌面 resume / 解锁 / 配置变化时调 recreateTaskbar，K0 打开后那条路自然通。
+     * 但手机上的管理器可能是模块补建的，不一定还有人去戳它，所以补建后隔几秒主动来一次。
+     * 只排一次，避免 onCreate 被重复触发时反复重建。
+     */
+    private static void scheduleForceRecreate(final Object mgr, final String reason) {
+        if (sForceScheduled) return;
+        sForceScheduled = true;
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        for (final int delay : new int[]{2500, 7000}) {
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!forcePhone()) return;
+                    forceRecreate(mgr, reason + "_" + delay);
+                }
+            }, delay);
+        }
+    }
+
+    /**
+     * 调一次 `recreateTaskbar(null, reason, false)`。
+     *
+     * profile 传 null 是**故意**的：ROM 里是
+     * `if (mUserUnlocked) { if (profile == null) profile = new TaskbarProfile(mContext); }`，
+     * 传 null 它自己用 mContext 造一个，比我们反射造完再改字段干净。
+     *
+     * 第三个参数 false = 不强行销毁重建。传 true 会先 destroyExistingTaskbar 把刚建好的上下文拆掉，
+     * 而这时 TaskbarControllers 还没接好，onDestroy 里直接 NPE。
+     */
+    private static void forceRecreate(final Object mgr, final String reason) {
+        if (mgr == null) return;
+        ensureTaskbarFeatureOn();
+        setBool(mgr, "mUserUnlocked", true);
+        if (fieldOf(mgr, "mTaskbarActivityContext") != null) {
+            logOnce("force_ok", "force: 主屏任务栏已经存在，不再重复建");
+            return;
+        }
+        java.lang.reflect.Method target = findRecreate(mgr);
+        if (target == null) {
+            XposedBridge.log(TAG + "force: 找不到 recreateTaskbar(TaskbarProfile,String,boolean)");
+            return;
+        }
+        try {
+            target.setAccessible(true);
+            target.invoke(mgr, new Object[]{null, reason, Boolean.FALSE});
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: recreateTaskbar(" + reason + ") 失败: "
+                    + android.util.Log.getStackTraceString(unwrap(t)));
+            return;
+        }
+        XposedBridge.log(TAG + "force: " + reason + " -> primary="
+                + fieldOf(mgr, "mTaskbarActivityContext")
+                + " contexts=" + fieldOf(mgr, "mTaskbarContexts"));
+        attachUiController(mgr);
+    }
+
+    /**
+     * 给已经建好的主屏任务栏补挂 UIController。
+     *
+     * ROM 只在「建的时候 mActivity 非空」才会调
+     * `applyUiControllerForDisplay(0, ctx)` → `createTaskbarUIControllerForActivity(mActivity)`。
+     * 我们是抢在 Activity 之前建的栏，所以要自己补这一步，否则任务栏窗口虽然 shown=true，
+     * 里面没有 TaskbarView 的内容，屏幕上就是一片透明。
+     */
+    private static void attachUiController(Object mgr) {
+        if (mgr == null) return;
+        Object ctx = fieldOf(mgr, "mTaskbarActivityContext");
+        Object act = fieldOf(mgr, "mActivity");
+        if (ctx == null || act == null) return;
+        java.lang.reflect.Method m = findDeclared(mgr, "applyUiControllerForDisplay");
+        if (m == null) {
+            logOnce("force_no_applyui", "force: 找不到 applyUiControllerForDisplay，无法补挂 UIController");
+            return;
+        }
+        try {
+            m.setAccessible(true);
+            m.invoke(mgr, 0, ctx);
+            XposedBridge.log(TAG + "force: 已补挂 UIController -> " + act.getClass().getSimpleName());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 补挂 UIController 失败: "
+                    + android.util.Log.getStackTraceString(unwrap(t)));
+        }
+    }
+
+    /** 在整条继承链上按名字找方法（ROM 这些方法都是 private，getMethods 拿不到）。 */
+    private static java.lang.reflect.Method findDeclared(Object o, String name) {
+        for (Class<?> c = o.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (name.equals(m.getName())) return m;
+            }
+        }
+        return null;
+    }
+
+    private static void setBool(Object o, String name, boolean v) {
+        try {
+            for (java.lang.reflect.Field f : allFields(o.getClass())) {
+                if (!name.equals(f.getName())) continue;
+                f.setAccessible(true);
+                f.setBoolean(o, v);
+                return;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 置 " + name + " 失败: " + t);
+        }
+    }
+
+    private static void setFloat(Object o, String name, float v) {
+        try {
+            for (java.lang.reflect.Field f : allFields(o.getClass())) {
+                if (!name.equals(f.getName())) continue;
+                f.setAccessible(true);
+                f.setFloat(o, v);
+                return;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 置 " + name + " 失败: " + t);
+        }
+    }
+
+    /** 找 `recreateTaskbar(TaskbarProfile, String, boolean)`；参数里有 null，不能用 XposedHelpers。 */
+    private static java.lang.reflect.Method findRecreate(Object mgr) {
+        try {
+            for (java.lang.reflect.Method m : mgr.getClass().getMethods()) {
+                if (!"recreateTaskbar".equals(m.getName())) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 3 && ps[1] == String.class && ps[2] == boolean.class) return m;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** InvocationTargetException 的 message 永远是 null，真正的原因在 cause 里。 */
+    private static Throwable unwrap(Throwable t) {
+        if (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) {
+            return t.getCause();
+        }
+        return t;
+    }
+
+    private static Object fieldOf(Object o, String name) {
+        if (o == null) return null;
+        try {
+            for (java.lang.reflect.Field f : allFields(o.getClass())) {
+                if (!name.equals(f.getName())) continue;
+                f.setAccessible(true);
+                return f.get(o);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object taskbarContext() {
+        try {
+            return XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("com.android.launcher3.taskbar.TaskbarUtils", sLoader),
+                    "getTaskbarActivityContext");
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** 上一次看到的「任务栏存在」判定值，只在变化时打印。 */
