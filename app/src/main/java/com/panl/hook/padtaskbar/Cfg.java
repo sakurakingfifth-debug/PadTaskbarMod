@@ -48,6 +48,17 @@ public final class Cfg {
     public static final String K_LAUNCHER_TASKBAR = "enable_launcher_taskbar";
 
     /**
+     * 长按菜单里的「任务栏设置」入口开关（Settings.System，默认 1）。
+     *
+     * ROM 在部分升级 / 数据迁移路径下会把它写成 0，表现就是长按桌面图标后
+     * 菜单里少了「任务栏设置」这一项。只有 0 才会关，写 1 就恢复。
+     */
+    public static final String K_TOOLS_LONG_PRESS = "enable_launcher_tools_longpress_entry";
+
+    /** 悬浮（浮窗）任务栏入口开关（Settings.System，默认 1），被写成 0 后上滑就不再出悬浮栏。 */
+    public static final String K_TOOLS_TRANSIENT = "enable_launcher_tools_transient_entry";
+
+    /**
      * 任务栏显示方式（模块自己接管，不用 ROM 那个坏掉的 key）。
      *
      * 1 = 悬浮（transient，手势导航时自动隐藏、底部上滑呼出）

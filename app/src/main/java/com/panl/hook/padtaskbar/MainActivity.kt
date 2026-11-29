@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
 
         ui = UiState()
         readSettings()
+        repairTaskbarEntries()
         ui.version = versionText()
         ui.currentVersion = currentVersionName()
         ui.updateSummary = getString(R.string.update_summary_idle, ui.currentVersion)
@@ -161,6 +162,27 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 操作 ----------
 
+    /**
+     * 修一次 ROM 侧的入口开关。
+     *
+     * `enable_launcher_tools_longpress_entry` / `..._transient_entry` 都是 Settings.System、
+     * 默认 1，但 ROM 在升级/数据迁移后会把它们写成 0 —— 表现就是长按桌面图标的菜单里
+     * 少了「任务栏设置」，上滑也不再出悬浮任务栏。这里只在「手机强制开启任务栏」打开时
+     * 把它们写回 1（没有写设置权限就跳过，不打扰用户）。
+     */
+    private fun repairTaskbarEntries() {
+        if (!ui.forcePhone) return
+        if (!Settings.System.canWrite(this)) return
+        Thread {
+            try {
+                if (geti(Cfg.K_TOOLS_LONG_PRESS, 1) != 1) put(Cfg.K_TOOLS_LONG_PRESS, 1)
+                if (geti(Cfg.K_TOOLS_TRANSIENT, 1) != 1) put(Cfg.K_TOOLS_TRANSIENT, 1)
+            } catch (t: Throwable) {
+                // 修不上就算了，别影响设置页
+            }
+        }.start()
+    }
+
     private fun saveAndRestart(restart: Boolean) {
         val h = ui.height
         val i = ui.icon
@@ -189,8 +211,15 @@ class MainActivity : ComponentActivity() {
             ok = ok and put(Cfg.K_RADIUS_DOCK_ON, if (rdOn) 1 else 0)
             ok = ok and put(Cfg.K_RADIUS_DOCK, rd)
             ok = ok and put(Cfg.K_THEME, theme)
-            // 强制开启时，同时把系统桌面自己的任务栏总开关打开
-            if (force) ok = ok and put(Cfg.K_LAUNCHER_TASKBAR, 1)
+            // 强制开启时，同时把系统桌面自己的任务栏总开关打开，
+            // 并把「长按菜单的任务栏入口」「悬浮任务栏入口」这两个也置 1
+            // —— ROM 在升级/迁移时会把它们写成 0，表现就是长按菜单里
+            //    少了「任务栏设置」、上滑也不出悬浮栏。
+            if (force) {
+                ok = ok and put(Cfg.K_LAUNCHER_TASKBAR, 1)
+                ok = ok and put(Cfg.K_TOOLS_LONG_PRESS, 1)
+                ok = ok and put(Cfg.K_TOOLS_TRANSIENT, 1)
+            }
 
             if (!ok) {
                 runOnUiThread {

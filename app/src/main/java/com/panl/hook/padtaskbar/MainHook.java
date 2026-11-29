@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.91 (192)";
+    private static final String VERSION = "v2.92 (193)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -116,6 +116,7 @@ public class MainHook implements IXposedHookLoadPackage {
         sb.append(runHook("SettingsPage", cl, this::hookSettingsPage) ? "settings=ok " : "settings=skip ");
         sb.append(runHook("Size", cl, this::hookSize) ? "size=ok " : "size=FAIL ");
         sb.append(runHook("PhoneForce", cl, this::hookPhoneForce) ? "phone=ok " : "phone=FAIL ");
+        sb.append(runHook("TaskbarDiag", cl, this::hookTaskbarDiag) ? "diag=ok " : "diag=FAIL ");
         sb.append(runHook("HideHandle", cl, this::hookHideHandle) ? "handle=ok " : "handle=FAIL ");
         sb.append(runHook("DockBlur", cl, this::hookDockBlur) ? "dock=ok " : "dock=FAIL ");
         sb.append(runHook("IconRefresh", cl, this::hookIconRefresh) ? "icon=ok" : "icon=skip");
@@ -1677,6 +1678,107 @@ public class MainHook implements IXposedHookLoadPackage {
         XposedBridge.log(TAG + "hooked phone force-enable");
     }
 
+    /** 上一次看到的「任务栏存在」判定值，只在变化时打印。 */
+    private static volatile int sLastTbPresent = -1;
+
+    /**
+     * 诊断：任务栏到底在「哪一步」被卡掉的。
+     *
+     * 17.5.5 的 TaskbarManager 把主屏硬编码排除了：
+     *   shouldCreateTaskbarForDisplay(Display) → displayId == 0 直接 return false
+     *   initializeTaskbarForDisplay(Display, String, boolean) → displayId == 0 直接 return
+     * 而 `TaskbarStateUtils.isTaskbarPresent()` 又要先拿到 TaskbarActivityContext 才继续，
+     * 拿不到就恒 false —— 长按菜单里的「任务栏设置」、上滑的悬浮任务栏都挂在这个判定上。
+     *
+     * 这组 hook **只打日志、不改任何行为**，用来在真机上确认卡在哪一步。
+     */
+    private void hookTaskbarDiag(ClassLoader cl) {
+        final Class<?> mgr = findOptional(cl, "任务栏管理器",
+                "com.android.launcher3.taskbar.TaskbarManager");
+        if (mgr != null) {
+            hookFirstMethod(mgr, new String[]{"shouldCreateTaskbarForDisplay"}, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        Object d = p.args.length > 0 ? p.args[0] : null;
+                        int id = -99;
+                        if (d != null) id = (Integer) XposedHelpers.callMethod(d, "getDisplayId");
+                        XposedBridge.log(TAG + "diag shouldCreateTaskbarForDisplay displayId=" + id
+                                + " -> " + p.getResult());
+                    } catch (Throwable ignored) { }
+                }
+            });
+            hookFirstMethod(mgr, new String[]{"initializeTaskbarForDisplay"}, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        Object d = p.args.length > 0 ? p.args[0] : null;
+                        int id = -99;
+                        if (d != null) id = (Integer) XposedHelpers.callMethod(d, "getDisplayId");
+                        XposedBridge.log(TAG + "diag initializeTaskbarForDisplay displayId=" + id);
+                    } catch (Throwable ignored) { }
+                }
+            });
+        }
+
+        // 任务栏管理器是不是根本没被 new 出来（手机机型 feature 恒 false）
+        final Class<?> otm = findOptional(cl, "Oplus 任务栏管理器",
+                "com.android.launcher3.taskbar.OplusTaskbarManager");
+        if (otm != null) {
+            XposedBridge.hookAllConstructors(otm, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    XposedBridge.log(TAG + "diag OplusTaskbarManager 已创建");
+                }
+            });
+        }
+
+        // TaskbarProfile 构造：mDisplayId / mIsTaskbarPresent / mIsSmallScreen
+        final Class<?> profile = findOptional(cl, "任务栏配置",
+                "com.android.launcher3.taskbar.TaskbarProfile");
+        if (profile != null) {
+            XposedBridge.hookAllConstructors(profile, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        Object did = XposedHelpers.getObjectField(p.thisObject, "mDisplayId");
+                        Object present = XposedHelpers.getObjectField(p.thisObject, "mIsTaskbarPresent");
+                        Object small = XposedHelpers.getObjectField(p.thisObject, "mIsSmallScreen");
+                        XposedBridge.log(TAG + "diag TaskbarProfile displayId=" + did
+                                + " present=" + present + " small=" + small);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "diag TaskbarProfile 读取失败: " + t);
+                    }
+                }
+            });
+        }
+
+        // 最终判定：TaskbarStateUtils.isTaskbarPresent()（长按菜单 / 上滑都问它）
+        final Class<?> utils = findOptional(cl, "任务栏状态工具",
+                "com.android.launcher3.taskbar.TaskbarStateUtils");
+        if (utils != null) {
+            hookFirstMethod(utils, new String[]{"isTaskbarPresent"}, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    boolean v = Boolean.TRUE.equals(p.getResult());
+                    int now = v ? 1 : 0;
+                    if (now == sLastTbPresent) return;
+                    sLastTbPresent = now;
+                    boolean hasCtx = false;
+                    try {
+                        hasCtx = XposedHelpers.callStaticMethod(
+                                XposedHelpers.findClass("com.android.launcher3.taskbar.TaskbarUtils", sLoader),
+                                "getTaskbarActivityContext") != null;
+                    } catch (Throwable ignored) { }
+                    XposedBridge.log(TAG + "diag TaskbarStateUtils.isTaskbarPresent=" + v
+                            + " hasActivityContext=" + hasCtx);
+                }
+            });
+        }
+
+        XposedBridge.log(TAG + "hooked 任务栏诊断（只打日志）");
+    }
+
     /** 从 Settings.System 读取模块设置页写入的配置；Application 还没创建时返回 false，下次再试。 */
     private static boolean ensureLoaded() {
         return ensureLoaded(null);
@@ -1701,6 +1803,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 sApp = (android.content.Context) at.getMethod("currentApplication").invoke(null);
             }
             if (sApp == null) return false;
+            // 记一行桌面版本，排查时先看这个，省得再来回问设备版本
+            try {
+                android.content.pm.PackageInfo pi = sApp.getPackageManager().getPackageInfo(PKG, 0);
+                XposedBridge.log(TAG + "所在桌面版本 " + pi.versionName + " (" + pi.getLongVersionCode() + ")");
+            } catch (Throwable ignored) {
+            }
             android.content.ContentResolver cr = sApp.getContentResolver();
             sEnabled = android.provider.Settings.System.getInt(cr, Cfg.K_ENABLED, 0) == 1;
             final boolean forcePhone =
@@ -1730,6 +1838,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     + " h=" + sHeight + " icon=" + sIcon + " touch=" + sTouch
                     + " radiusDock=" + (sRadiusDockOn ? sRadiusDock + "dp" : "original")
                     + "(raw " + radiusRaw + ")");
+            // ROM 侧的任务栏开关：ROM 自己的「有没有任务栏」判定会读这几个（默认都是 1）
+            try {
+                for (String k : new String[]{"enable_launcher_taskbar",
+                        "enable_launcher_tools_longpress_entry",
+                        "enable_launcher_tools_transient_entry"}) {
+                    XposedBridge.log(TAG + "ROM 开关 " + k + " = "
+                            + android.provider.Settings.System.getInt(cr, k, -1));
+                }
+            } catch (Throwable ignored) {
+            }
             // 这两项在设置页里挂在「手机强制开任务栏」下面（根开关没开时置灰），
             // 所以配置里即使存着 1 也不会生效。日志里说清楚，免得当成 bug 查。
             if (!forcePhone && (blurRaw || radiusRaw)) {
