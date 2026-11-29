@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.90 (191)";
+    private static final String VERSION = "v2.91 (192)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -58,6 +58,14 @@ public class MainHook implements IXposedHookLoadPackage {
     /** Dock 栏圆角：开关关闭时不介入（保持原版胶囊）。 */
     private static volatile boolean sRadiusDockOn;
     private static volatile int sRadiusDock = Cfg.DEF_RADIUS_DOCK;
+    /** 圆角设置的刷新节流（设置页改了滑块后不必重启桌面）。 */
+    private static volatile long sLastRadiusCfgAt;
+    /** 17.5.5 起 ROM 用「高度 × 常量」算圆角，常量从 OplusHotseat 的静态字段读，读不到按 0.5。 */
+    private static volatile float sDockSmoothFactor;
+    /** 底栏背景的实测高度（px）：圆角百分比按它换算，别用 View 高度。 */
+    private static volatile float sDockBgHeightPx;
+    /** 17.5.5 的可见性接口节流（MultiValueAlpha 的 set 会触发重绘，不能每帧调）。 */
+    private static volatile long sLastVisibleAt;
 
     /** 桌面底栏模糊：只在 OplusHotseat 自己的方法里放行几个判断，作用域靠这个标记限定。 */
     private static final ThreadLocal<Boolean> sInDockBg = new ThreadLocal<>();
@@ -67,6 +75,14 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 兜底背景的节流，避免每帧重建。 */
     private static volatile long sLastFallbackAt;
     private static volatile int sFallbackCount;
+    /** 兜底设上去的那个背景 drawable：还在用就只改圆角，不重建。 */
+    private static volatile java.lang.ref.WeakReference<android.graphics.drawable.Drawable> sFallbackDrawable;
+    /** 兜底背景当前生效的圆角 px / 上次同步时间。 */
+    private static volatile float sFallbackRadiusPx = -1f;
+    private static volatile long sLastRetuneAt;
+    /** 底栏 View 的弱引用 + 设置监听是否已挂，用来做到「拖滑块即时生效」。 */
+    private static volatile java.lang.ref.WeakReference<android.view.View> sDockView;
+    private static volatile boolean sRadiusObserver;
     /** 让桌面自己建背景的尝试次数 / 时间（失败时不能每帧都试，setDockerBackground 里有 Canvas、Paint 等开销）。 */
     private static volatile long sLastBuildAt;
     private static volatile int sBuildAttempts;
@@ -144,11 +160,17 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
         }
-        return sDockGlowOn;
+        return sDockGlowOn && ensureLoaded() && sEnabled;
     }
 
     private static boolean blurOn() {
-        return ensureLoaded() && sBlur;
+        // 总开关必须管住底栏这一整套：模块关掉后不能再建背景、改圆角
+        return ensureLoaded() && sEnabled && sBlur;
+    }
+
+    /** 底栏这套（模糊 / 圆角）要不要介入：总开关 + 两个子项里任意一个开着。 */
+    private static boolean dockOn() {
+        return ensureLoaded() && sEnabled && (sBlur || sRadiusDockOn);
     }
 
     // ==================== 悬浮 / 常驻 ====================
@@ -429,9 +451,9 @@ public class MainHook implements IXposedHookLoadPackage {
         final Class<?> seat = XposedHelpers.findClass("com.android.launcher3.OplusHotseat", cl);
         // 17.5.4 起 ScreenUtils 被混淆成 wn9（类里还留着 "ScreenUtils" 字符串常量），
         // 判断折叠屏展开的方法也从 isFoldScreenExpanded 变成了 j()。
-        // 17.5.5 又把类名换成了 bo9（方法还是 j）——这类混淆名每个版本都会变，只能往候选里加。
+        // 17.5.5 的类名又换过一次：bo9 → zn9（方法还是 j）。这类混淆名每个版本都会变，只能往候选里加。
         final Class<?> screenUtils = findOptional(cl, "dock 折叠屏判断",
-                "com.android.common.util.ScreenUtils", "wn9", "bo9");
+                "com.android.common.util.ScreenUtils", "wn9", "bo9", "zn9");
         final Class<?> propsCompanion = XposedHelpers.findClass(
                 "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
         final Class<?> propsClass = XposedHelpers.findClass(
@@ -483,23 +505,104 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (!ensureLoaded() || !sRadiusDockOn || p.args == null) return;
                     if (!(p.args.length > 1) || !(p.args[0] instanceof Context)) return;
                     if (!(p.args[1] instanceof Float)) return;
-                    // 原版传的就是「高度 / 2」，按百分比取其中一部分（100% = 胶囊）
+                    // 17.5.4 传的是「高度 / 2」，17.5.5 改成了「高度 × BACKGROUND_SMOOTH_CORNER_RADIUS_FACTOR」
+                    // （0.44 / 0.26，不再是 0.5）。所以不能像以前那样直接 cap*2 当高度。
+                    // 优先用实测的背景高度（最准），拿不到才按常量反推。
                     float cap = (Float) p.args[1];
-                    p.args[1] = Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), cap * 2f);
-                    logOnce("dockRadiusSolid", "dock: solid bg radius -> " + p.args[1] + "px (cap " + cap + ")");
+                    float h = sDockBgHeightPx;
+                    if (h <= 0f) {
+                        float factor = dockSmoothFactor();
+                        h = factor > 0.05f ? cap / factor : cap * 2f;
+                    }
+                    float px = Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), h);
+                    float half = h / 2f;
+                    p.args[1] = Math.min(px, half);
+                    logOnce("dockRadiusSolid", "dock: solid bg radius -> " + p.args[1] + "px (cap " + cap
+                            + ", h=" + Math.round(h) + ")");
                 }
             }).size();
         } catch (Throwable t) {
             XposedBridge.log(TAG + "dock radius (solid) hook failed: " + t);
         }
 
-        // 拦截 0：入口。onDraw 里原本只有折叠屏才会调 updateDockerBgIfNecessary，这里替它调。
+        // 17.5.5 的模糊分支把圆角写死在 ROM 里：
+        //   setDockerBackground() → updateBlurParams(measuredHeight × BACKGROUND_SMOOTH_CORNER_RADIUS_FACTOR)
+        // 半径只由机型常量决定，滑块完全不起作用 —— 17.5.4 走的是
+        // ExpandUtils.getHotseatNormalBgDrawable 的纯色分支，所以以前那个 hook 还管用，
+        // 到了 17.5.5 就「怎么拖都没反应」。这里把半径参数换掉，模糊层才会跟着滑块变。
+        int n9 = 0;
+        try {
+            n9 = XposedBridge.hookAllMethods(seat, "updateBlurParams", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!ensureLoaded()) return;
+                    refreshDockRadiusCfg();
+                    if (!sRadiusDockOn) return;
+                    if (p.args == null || p.args.length < 1 || !(p.args[0] instanceof Float)) return;
+                    float h = dockBgHeightPx(p.thisObject);
+                    if (h <= 0f) return;
+                    float px = Math.min(Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), h), h / 2f);
+                    p.args[0] = px;
+                    logOnce("dockRadiusBlur", "dock: blur radius -> " + px + "px (h=" + Math.round(h) + ")");
+                }
+            }).size();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "dock radius (blur) hook failed: " + t);
+        }
+
+
+        // 17.5.4 起「底栏背景该不该存在」的闸门换成了机型 feature（zn9.j），
+        // onDraw 里还套了一层 uy.c1()。手机上这两处恒 false，于是 setDockerBackground
+        // 从来不会被调用 —— 不只是圆角，连背景本身都不会被创建（日志里
+        // mDockerBackgroundDrawable 永远是 null）。
+        //
+        // 以前靠「在 onDraw 前自己调一次 + ThreadLocal 放行判断」还能过，现在不行了：
+        // 桌面自己的 onDraw 随后会再调一次，此时 ThreadLocal 已退出，j() 返回 false，
+        // 于是把我们刚建好的背景 clearDockerBackground() 掉，同一帧就白干。
+        //
+        // 所以这里直接接管这个方法：模块开启时，没有背景就自己建（内部走 ROM 的
+        // setDockerBackground，圆角/模糊都还是原厂逻辑），有背景就什么都不做。
+        int n8 = 0;
+        try {
+            n8 = XposedBridge.hookAllMethods(seat, "updateDockerBgIfNecessary", new XC_MethodReplacement() {
+                @Override
+                protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                    if (!ensureLoaded() || !sEnabled) {
+                        return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                    }
+                    refreshDockRadiusCfg();
+                    // 模糊关掉、圆角开着时也得接管：ROM 的 clearDockerBackground() 会把
+                    // mShortcutsAndWidgets 的背景一起 setBackground(null)，我们兜底设的胶囊
+                    // 会被它每帧擦掉，表现就是「Dock 背景一闪一闪 / 圆角拖了没反应」。
+                    if (!blurOn() && !sRadiusDockOn) {
+                        return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                    }
+                    if (field(p.thisObject, "mDockerBackgroundDrawable") != null) return null;
+                    // 建背景必须在「dock 流程内」，isSupportNewBlur / 折叠展开这两个判断才会被放行
+                    final Boolean prev = enterDock(true);
+                    try {
+                        XposedHelpers.callMethod(p.thisObject, "setDockerBackground");
+                        logOnce("buildDockerBg", "dock: 自主补建底栏背景（ROM 的机型闸门在手机上恒 false）");
+                    } catch (Throwable t) {
+                        logOnce("buildDockerBgFail", "dock: 补建底栏背景失败: " + t);
+                    } finally {
+                        exitDock(prev);
+                    }
+                    return null;
+                }
+            }).size();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "dock updateDockerBgIfNecessary hook failed: " + t);
+        }
+
+
+        // 拦截 0：入口。onDraw 里原本只有折叠屏才会调 updateDockerBgIfNecessary，这里也替它调一次。
         // onDraw 不一定每帧都跑（ViewGroup 没背景时会被 WILL_NOT_DRAW 跳过），
         // 所以 dispatchDraw 也挂一份作为入口，两边共用同一份节流逻辑。
         XC_MethodHook drawHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam p) {
-                if (!blurOn()) return;
+                if (!dockOn()) return;
                 dockDrawTick(p.thisObject);
             }
         };
@@ -513,7 +616,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 final Object self = p.thisObject;
                 // 触点光效：和模糊/圆角开关无关，装上就一直生效
                 if (self instanceof android.view.View) installDockGlow((android.view.View) self);
-                if (!blurOn()) return;
+                if (self instanceof android.view.View) watchRadiusSetting((android.view.View) self);
+                if (!dockOn()) return;
                 setBoolField(self, "mBackgroundVisible", true);
                 try {
                     // 让 onDraw 一定会被调用（否则上面那个入口可能永远不触发）
@@ -534,7 +638,168 @@ public class MainHook implements IXposedHookLoadPackage {
         XposedBridge.log(TAG + "hooked dock blur (isSupportNewBlur=" + n1 + ", isFoldScreenExpanded=" + n2
                 + ", setBlurParams=" + n3 + ", setDockerBackground=" + n4
                 + ", updateBlurParams=" + n5 + ", onDraw=" + n6
-                + ", getHotseatNormalBgDrawable=" + n7 + ")");
+                + ", getHotseatNormalBgDrawable=" + n7
+                + ", updateDockerBgIfNecessary=" + n8 + ")");
+    }
+
+    /**
+     * 监听圆角设置的变化，变了一次就重绘一次 Dock。
+     *
+     * <p>设置页改的是 {@code Settings.System}，桌面进程里的 {@code sRadiusDock} 是启动时读的缓存，
+     * 不监听就只能重启桌面才生效 —— 用户看到的就是「滑块拖了没反应」。这里挂一个
+     * ContentObserver，改完立刻把 Dock 标脏，下一帧走 {@link #dockDrawTick} 重读并重新下发圆角。
+     */
+    private static void watchRadiusSetting(final android.view.View seat) {
+        if (sRadiusObserver) {
+            sDockView = new java.lang.ref.WeakReference<>(seat);
+            return;
+        }
+        final android.content.Context ctx = seat.getContext();
+        if (ctx == null) return;
+        try {
+            android.database.ContentObserver o = new android.database.ContentObserver(
+                    new android.os.Handler(android.os.Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    sLastRadiusCfgAt = 0; // 立刻重读，不吃 800ms 节流
+                    final android.view.View v = sDockView == null ? null : sDockView.get();
+                    if (v == null) return;
+                    // 只 invalidate 不保险：桌面在静态页面上不一定重走 onDraw，
+                    // 所以这里直接把圆角下发一次（幂等，重复调用没有副作用）。
+                    refreshDockRadiusCfg();
+                    if (!sRadiusDockOn) {
+                        XposedBridge.log(TAG + "dock: 圆角设置变化 -> 已关闭，保持原版");
+                        return;
+                    }
+                    if (field(v, "mDockerBackgroundDrawable") != null) {
+                        applyDockRadius(field(v, "mBlurProp"), v, false);
+                    } else {
+                        fallbackDockBackground(v);
+                    }
+                    v.invalidate();
+                }
+            };
+            android.content.ContentResolver cr = ctx.getContentResolver();
+            cr.registerContentObserver(
+                    android.provider.Settings.System.getUriFor(Cfg.K_RADIUS_DOCK), false, o);
+            cr.registerContentObserver(
+                    android.provider.Settings.System.getUriFor(Cfg.K_RADIUS_DOCK_ON), false, o);
+            sRadiusObserver = true;
+            sDockView = new java.lang.ref.WeakReference<>(seat);
+        } catch (Throwable t) {
+            logOnce("radiusObserverFail", "dock: 圆角设置监听装不上: " + t);
+        }
+    }
+
+    /**
+     * 底栏圆角换算用的参考高度（px）。
+     *
+     * 圆角最终是画在**背景 drawable 自己的 bounds** 上的（模糊层用 mOriginBounds，
+     * 纯色层用 setBounds 设的范围），所以百分比必须按这个高度换算，不能按 View 高度：
+     * 17.5.5 的 OplusHotseat 是整块 CellLayout（手机上量出来能到整屏高度），
+     * 按它算出来的 100% 会大得离谱，被 drawable 内部再夹一次，滑块就变成「拖了没反应」。
+     */
+    private static float dockBgHeightPx(Object seat) {
+        try {
+            Object d = field(seat, "mDockerBackgroundDrawable");
+            if (d instanceof android.graphics.drawable.Drawable) {
+                Object ob = field(d, "mOriginBounds");
+                android.graphics.Rect b = ob instanceof android.graphics.Rect
+                        ? (android.graphics.Rect) ob
+                        : ((android.graphics.drawable.Drawable) d).getBounds();
+                if (b != null && b.height() > 0) {
+                    sDockBgHeightPx = b.height();
+                    return sDockBgHeightPx;
+                }
+            }
+            Object sw = field(seat, "mShortcutsAndWidgets");
+            if (sw instanceof android.view.View && ((android.view.View) sw).getHeight() > 0) {
+                sDockBgHeightPx = ((android.view.View) sw).getHeight();
+                return sDockBgHeightPx;
+            }
+        } catch (Throwable ignored) {
+        }
+        return sDockBgHeightPx;
+    }
+
+    /**
+     * 让底栏背景保持可见。
+     *
+     * 17.5.4 及以前是 `mBackgroundVisible` 这个 boolean；
+     * 17.5.5 把这个字段删了，可见性改成 `OplusMultiValueAlpha` 上的属性，
+     * 对外只剩 `setBackgroundVisible(boolean)` / `setBackgroundAlpha(float)`。
+     * 所以这里两种都试，有字段就写字段，没有就走方法（调用本身会触发重绘，做 400ms 节流）。
+     */
+    private static void forceDockVisible(Object seat) {
+        try {
+            XposedHelpers.setBooleanField(seat, "mBackgroundVisible", true);
+            return;
+        } catch (Throwable ignored) {
+        }
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastVisibleAt < 400) return;
+        sLastVisibleAt = now;
+        try {
+            callLoose(seat, "setBackgroundVisible", true);
+            Object alpha = callLoose(seat, "getBackgroundAlpha");
+            Object a0 = alpha == null ? null : callLoose(alpha, "get", 0);
+            Object v0 = a0 == null ? null : callLoose(a0, "getValue");
+            if (!(v0 instanceof Number) || ((Number) v0).floatValue() < 0.99f) {
+                callLoose(seat, "setBackgroundAlpha", 1f);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * ROM 算 Dock 底栏圆角用的比例常量。
+     *
+     * 17.5.4 及以前：`getHotseatNormalBgDrawable(ctx, height / 2f)`，即 0.5。
+     * 17.5.5：改成 `height * BACKGROUND_SMOOTH_CORNER_RADIUS_FACTOR`，
+     * 这个静态字段的值由 `SmoothRoundedManager.useSmoothCornerV2()` 决定（0.44 / 0.26）。
+     *
+     * 所以拿到参数后不能直接 `cap * 2` 当高度用，否则算出来的半径偏小，
+     * 表现就是「滑块拖到 100% 也不是胶囊」。这里读真实常量反推高度。
+     */
+    private static float dockSmoothFactor() {
+        if (sDockSmoothFactor > 0f) return sDockSmoothFactor;
+        float f = 0.5f;
+        try {
+            Class<?> hs = XposedHelpers.findClassIfExists("com.android.launcher3.OplusHotseat", sLoader);
+            if (hs != null) {
+                float v = XposedHelpers.getStaticFloatField(hs, "BACKGROUND_SMOOTH_CORNER_RADIUS_FACTOR");
+                if (v > 0.05f && v <= 0.6f) f = v;
+            }
+        } catch (Throwable ignored) {
+        }
+        sDockSmoothFactor = f;
+        return f;
+    }
+
+    /**
+     * 设置页改了圆角滑块后，桌面进程里的缓存还是旧的，必须重启桌面才生效 ——
+     * 这里在 dock 绘制时节流重读一次设置，让滑块即时生效（也顺带处理「开关刚打开」的情况）。
+     */
+    private static void refreshDockRadiusCfg() {
+        final android.content.Context ctx = sApp;
+        if (ctx == null) return;
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastRadiusCfgAt < 800) return;
+        sLastRadiusCfgAt = now;
+        try {
+            android.content.ContentResolver cr = ctx.getContentResolver();
+            final boolean on = android.provider.Settings.System.getInt(cr, Cfg.K_RADIUS_DOCK_ON, 0) == 1;
+            final int v = Cfg.clampRadius(android.provider.Settings.System.getInt(
+                    cr, Cfg.K_RADIUS_DOCK, Cfg.DEF_RADIUS_DOCK));
+            final boolean nextOn = sEnabled && sForcePhone && on;
+            if (nextOn != sRadiusDockOn || v != sRadiusDock) {
+                sRadiusDockOn = nextOn;
+                sRadiusDock = v;
+                sLastNodeShape = null; // 形状缓存失效，下一次绘制重新下发 outline
+                XposedBridge.log(TAG + "dock: radius cfg -> " + (nextOn ? v + "%" : "off"));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -551,7 +816,9 @@ public class MainHook implements IXposedHookLoadPackage {
      * 拿不到 RenderNode（比如纯色背景）时退回老办法：直接把圆角交给桌面，并夹到「高度 / 2」。
      */
     private static void applyDockRadius(Object prop, Object seat, boolean fromBuild) {
-        if (!ensureLoaded() || !sRadiusDockOn) return;
+        if (!ensureLoaded()) return;
+        refreshDockRadiusCfg();
+        if (!sRadiusDockOn) return;
         try {
             Object raw = field(seat, "mDockerBackgroundDrawable");
             if (!(raw instanceof android.graphics.drawable.Drawable)) return;
@@ -751,7 +1018,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 });
             }
-            logOnce("dockGlow", "dock: touch glow installed");
+            logOnce("dockGlow", "dock: touch glow listener installed (总开关/光效开关关闭时不绘制)");
         } catch (Throwable t) {
             logOnce("dockGlowFail", "dock: touch glow failed: " + t);
         }
@@ -897,7 +1164,8 @@ public class MainHook implements IXposedHookLoadPackage {
             node.setOutline(outline);
             node.setClipToOutline(true);
             sLastNodeShape = key;
-            logOnce("dockRadius", "dock: render-node outline " + (int) dp + "dp on " + w + "x" + h);
+            XposedBridge.log(TAG + "dock: render-node outline " + (int) dp + "% -> " + (int) px
+                    + "px on " + w + "x" + h);
         } catch (Throwable t) {
             logOnce("dockRadiusNodeFail", "dock: render-node outline failed: " + t);
         }
@@ -1005,6 +1273,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void dockDrawTick(Object self) {
         try {
             setBoolField(self, "mBackgroundVisible", true);
+            refreshDockRadiusCfg();
             if (field(self, "mDockerBackgroundDrawable") != null) {
                 forceDockAlpha(self);
                 // 背景已经建好了：这里补一次圆角（构造时高度可能还是 0，那一次会跳过）
@@ -1076,6 +1345,37 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
+     * 兜底背景还在用：只改它的圆角，不要每 400ms 重建一个新 drawable。
+     *
+     * <p>17.5.5 的 Pad 上模糊控制器建不出来（prepareBlur 返回 null），Dock 背景实际是
+     * 这里兜底设上去的 {@code getHotseatNormalBgDrawable}。那条路径上
+     * {@code mDockerBackgroundDrawable} 一直是 null，{@link #applyDockRadius} 根本走不进来，
+     * 所以滑块的实时生效必须在这里做，否则就是「拖了没反应，重启桌面才变」。
+     *
+     * @return true 表示已经接管（调用方不要再往下建背景）
+     */
+    private static boolean retuneFallbackRadius(android.view.View target, long now) {
+        final android.graphics.drawable.Drawable known =
+                sFallbackDrawable == null ? null : sFallbackDrawable.get();
+        if (known == null || target.getBackground() != known) return false;
+        if (!sRadiusDockOn) return true;
+        if (now - sLastRetuneAt < 120) return true;
+        sLastRetuneAt = now;
+        final float h = target.getHeight();
+        if (h <= 0f) return true;
+        final float px = Math.min(Cfg.radiusPx(Cfg.clampRadius(sRadiusDock), h), h / 2f);
+        if (Math.abs(px - sFallbackRadiusPx) < 1f) return true;
+        if (callIfPresent(known, "setCornerRadius", px)) {
+            sFallbackRadiusPx = px;
+            target.invalidate();
+            // 只在真的变了才打日志，滑块拖动时正好能一条条看到
+            XposedBridge.log(TAG + "dock: fallback radius -> " + Math.round(px) + "px ("
+                    + Cfg.clampRadius(sRadiusDock) + "%, h=" + Math.round(h) + ")");
+        }
+        return true;
+    }
+
+    /**
      * 桌面自己没建出 drawable 时的兜底（只在 mDockerBackgroundDrawable 为空时调用，有节流）。
      * 注意：兜底只设 View 的背景，不写 mDockerBackgroundDrawable —— 否则桌面会认为背景已存在，
      * 以后即使条件具备也不会再自己建模糊背景了。
@@ -1092,7 +1392,11 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         if (target.getChildCount() == 0 || target.getWidth() <= 0 || target.getHeight() <= 0) return;
         long now = android.os.SystemClock.uptimeMillis();
-        if (now - sLastFallbackAt < 400 || sFallbackCount >= 20) return;
+        // 背景已经是兜底建的那个：只同步圆角，别重建
+        if (retuneFallbackRadius(target, now)) return;
+        // 只按时间节流，不再设总次数上限：17.5.5 上 ROM 有时会在重建视图后把背景清掉，
+        // 次数用完就再也不补，表现就是「用着用着 Dock 背景没了」。
+        if (now - sLastFallbackAt < 400) return;
         sLastFallbackAt = now;
         sFallbackCount++;
         android.content.Context ctx = target.getContext();
@@ -1118,11 +1422,15 @@ public class MainHook implements IXposedHookLoadPackage {
         // 2) 桌面自己的纯色 docker 背景（折叠屏展开时用的就是它）
         try {
             Class<?> eu = XposedHelpers.findClass("com.android.launcher3.hotseat.expand.ExpandUtils", cl);
-            Object d = callStaticLoose(eu, "getHotseatNormalBgDrawable", ctx, target.getHeight() / 2f);
+            // 传参要跟 ROM 保持一致（17.5.5 是高度 × 常量），这样上面那个 hook 反推出的高度才准
+            Object d = callStaticLoose(eu, "getHotseatNormalBgDrawable",
+                    ctx, target.getHeight() * dockSmoothFactor());
             if (d instanceof android.graphics.drawable.Drawable) {
                 android.graphics.drawable.Drawable dd = (android.graphics.drawable.Drawable) d;
                 dd.setAlpha(255);
                 target.setBackground(dd);
+                sFallbackDrawable = new java.lang.ref.WeakReference<>(dd);
+                sFallbackRadiusPx = -1f; // 下一次 tick 用当前滑块值校准一次
                 logOnce("solid", "dock: fallback to getHotseatNormalBgDrawable " + name(dd));
                 return;
             }
@@ -1142,6 +1450,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     : 28f * ctx.getResources().getDisplayMetrics().density;
             g.setCornerRadius(Math.min(want, hh / 2f));
             target.setBackground(g);
+            sFallbackDrawable = new java.lang.ref.WeakReference<>(g);
+            sFallbackRadiusPx = Math.min(want, hh / 2f);
             logOnce("plain", "dock: fallback to plain translucent capsule");
         } catch (Throwable t) {
             logOnce("plainErr", "dock: plain capsule failed: " + t);
@@ -1411,7 +1721,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     cr, Cfg.K_DOCK_GLOW, Cfg.DEF_DOCK_GLOW) == 1;
             final boolean radiusRaw =
                     android.provider.Settings.System.getInt(cr, Cfg.K_RADIUS_DOCK_ON, 0) == 1;
-            sRadiusDockOn = forcePhone && radiusRaw;
+            sRadiusDockOn = sEnabled && forcePhone && radiusRaw;
             sRadiusDock = Cfg.clampRadius(android.provider.Settings.System.getInt(
                     cr, Cfg.K_RADIUS_DOCK, Cfg.DEF_RADIUS_DOCK));
             sLoaded = true;
