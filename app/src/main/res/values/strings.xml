@@ -103,4 +103,7 @@
     <string name="update_download_desc">Downloading the new version</string>
     <string name="toast_downloading">Download started. Tap the notification to install when it finishes</string>
     <string name="toast_no_browser">No app can open this link</string>
+    <string name="tb_settings_title">Taskbar settings</string>
+    <string name="tb_settings_summary">Open the system taskbar page: floating / persistent, what to show</string>
+    <string name="toast_tb_settings_missing">This launcher version has no taskbar settings page</string>
 </resources>

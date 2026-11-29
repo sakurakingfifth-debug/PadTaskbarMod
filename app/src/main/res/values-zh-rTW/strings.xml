@@ -103,4 +103,7 @@
     <string name="update_download_desc">正在下載新版本</string>
     <string name="toast_downloading">已開始下載，完成後點通知安裝</string>
     <string name="toast_no_browser">沒有可以開啟這個連結的應用</string>
+    <string name="tb_settings_title">任務欄設定</string>
+    <string name="tb_settings_summary">開啟系統自帶的「任務欄」頁：懸浮 / 常駐、顯示內容都在那兒</string>
+    <string name="toast_tb_settings_missing">這個桌面版本沒有任務欄設定頁</string>
 </resources>

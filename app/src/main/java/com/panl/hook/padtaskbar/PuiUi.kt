@@ -324,7 +324,10 @@ private fun PuiPageSize(ui: UiState, scroll: androidx.compose.foundation.ScrollS
                 title = stringResource(R.string.force_title),
                 subtitle = stringResource(R.string.force_summary),
                 checked = ui.forcePhone,
-                onChange = { ui.forcePhone = it },
+                onChange = {
+                    ui.forcePhone = it
+                    if (it) ui.persistent = true   // 手机上只能常驻
+                },
                 showDivider = true
             )
             PuiSwitchRow(
@@ -357,6 +360,19 @@ private fun PuiPageSize(ui: UiState, scroll: androidx.compose.foundation.ScrollS
                 showDivider = false
             ) { ui.radius = it }
         }
+
+        // 手机上没有 ROM 的「桌面设置 → 任务栏」入口，但那一页可以直接拉起，
+        // 里面就是「任务栏显示方式（悬浮 / 常驻）」这些开关。
+        if (ui.forcePhone) {
+            PuiGroup(title = null) {
+                PuiNavRow(
+                    iconRes = R.drawable.ic_apps,
+                    title = stringResource(R.string.tb_settings_title),
+                    subtitle = stringResource(R.string.tb_settings_summary),
+                    showDivider = false
+                ) { ui.onOpenTaskbarSettings?.invoke() }
+            }
+        }
     }
 }
 
@@ -382,8 +398,10 @@ private fun PuiPageMore(ui: UiState, scroll: androidx.compose.foundation.ScrollS
                 icon = PuiIcon.Phone,
                 title = stringResource(R.string.persistent_title),
                 subtitle = stringResource(R.string.persistent_summary),
-                checked = ui.persistent,
-                onChange = { ui.persistent = it },
+                // 手机上（强制开启任务栏）没有「上滑呼出」手势通道，悬浮布局会把整条
+                // 任务栏藏在屏幕外，所以强制常驻，开关跟着一起锁死。
+                checked = ui.persistent || ui.forcePhone,
+                onChange = { if (!ui.forcePhone) ui.persistent = it },
                 showDivider = true
             )
             PuiSwitchRow(

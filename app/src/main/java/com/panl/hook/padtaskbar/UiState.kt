@@ -83,4 +83,6 @@ class UiState {
     var onOpenGithub: (() -> Unit)? = null
     /** 打开「软件更新」独立页。 */
     var onOpenUpdate: (() -> Unit)? = null
+    /** 打开系统自带的「任务栏」设置页（悬浮 / 常驻、显示内容都在那儿）。 */
+    var onOpenTaskbarSettings: (() -> Unit)? = null
 }

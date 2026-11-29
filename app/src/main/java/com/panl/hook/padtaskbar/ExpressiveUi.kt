@@ -277,7 +277,10 @@ private fun PageSize(ui: UiState, scroll: ScrollState, topPad: Dp) {
                 title = stringResource(R.string.force_title),
                 summary = stringResource(R.string.force_summary),
                 checked = ui.forcePhone,
-                onChange = { ui.forcePhone = it }
+                onChange = {
+                    ui.forcePhone = it
+                    if (it) ui.persistent = true   // 手机上只能常驻，见「常驻任务栏」那条
+                }
             )
             Spacer(Modifier.height(16.dp))
             ExpSwitchRow(
@@ -305,6 +308,16 @@ private fun PageSize(ui: UiState, scroll: ScrollState, topPad: Dp) {
                 max = Cfg.RADIUS_MAX
             ) { ui.radius = it }
         }
+
+        // 手机上 ROM 不会在「桌面设置」里给出任务栏入口，但那一页本身是可以直接打开的：
+        // 里面正好有「任务栏显示方式（悬浮 / 常驻）」这些开关，用户就是在这儿找它的。
+        if (ui.forcePhone) {
+            NavCard(
+                icon = R.drawable.ic_apps,
+                title = stringResource(R.string.tb_settings_title),
+                summary = stringResource(R.string.tb_settings_summary)
+            ) { ui.onOpenTaskbarSettings?.invoke() }
+        }
     }
 }
 
@@ -327,8 +340,10 @@ private fun PageMore(ui: UiState, scroll: ScrollState, topPad: Dp) {
         SwitchCard(
             title = stringResource(R.string.persistent_title),
             summary = stringResource(R.string.persistent_summary),
-            checked = ui.persistent,
-            onChange = { ui.persistent = it },
+            // 手机上（强制开启任务栏）没有 ROM 的「上滑呼出」手势通道，悬浮布局会把
+            // 整条任务栏藏在屏幕外，所以强制走常驻。这里让开关跟着一起锁死，别让人设了没效果。
+            checked = ui.persistent || ui.forcePhone,
+            onChange = { if (!ui.forcePhone) ui.persistent = it },
             icon = R.drawable.ic_apps
         )
         SwitchCard(

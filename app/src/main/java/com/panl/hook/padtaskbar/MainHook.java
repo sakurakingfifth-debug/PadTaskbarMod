@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.93 (194)";
+    private static final String VERSION = "v2.94 (195)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -1559,6 +1559,40 @@ public class MainHook implements IXposedHookLoadPackage {
      * isSmallScreenForTaskbar 仍被强制 false、isTaskbarPresent 仍被替换、
      * TaskbarProfile 仍被强改，模块「关了还在动桌面」。
      */
+    private static boolean isPhoneDevice() {
+        try {
+            Context c = sApp;
+            if (c == null) {
+                c = (Context) XposedHelpers.callStaticMethod(
+                        XposedHelpers.findClass("android.app.ActivityThread", null),
+                        "currentApplication");
+            }
+            if (c == null) return false;
+            return c.getResources().getConfiguration().smallestScreenWidthDp < 600;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 真正生效的「任务栏显示方式」。
+     *
+     * 手机上（我们强建出来的任务栏）没有 ROM 的「从底部上滑呼出」手势通道：
+     * 悬浮布局会把任务栏整条藏在窗口下沿之外，而没有任何东西能把它拉上来 ——
+     * 表现就是「设了悬浮，任务栏彻底不见了」。
+     * 所以手机上无论设置里选什么，都按常驻布局建栏，保证任务栏一定看得见。
+     */
+    private static int effectiveTransient() {
+        final int mine = transientMode();
+        if (mine != Cfg.TRANSIENT_UNSET && mine != Cfg.TRANSIENT_PERSISTENT
+                && forcePhone() && isPhoneDevice()) {
+            logOnce("phone_force_persistent",
+                    "手机没有上滑呼出手势，悬浮布局会整条藏在屏幕外，按常驻建栏");
+            return Cfg.TRANSIENT_PERSISTENT;
+        }
+        return mine;
+    }
+
     private static boolean forcePhone() {
         return ensureLoaded() && sEnabled && sForcePhone;
     }
@@ -1746,6 +1780,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         forceRecreate(m, "module_force_activity");
                     } else {
                         attachUiController(m);
+                        fixTaskbarWindow(fieldOf(m, "mTaskbarActivityContext"));
                     }
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + "force: setActivity 后建栏失败: " + t);
@@ -1753,23 +1788,55 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         });
 
-        // ④ 背景：TaskbarBackgroundRenderer 用 backgroundProgress 当透明度，手机机型上这个值
-        // 一直停在 0（ROM 认为没有常驻任务栏），于是窗口建出来了图标能看见、底色全透明，
-        // 应用内容直接透在图标底下。绘制前把它顶到 1，让它按常驻样式画底色。
-        final Class<?> bgRenderer = findOptional(cl, "任务栏背景绘制器",
-                "com.android.launcher3.taskbar.TaskbarBackgroundRenderer");
-        if (bgRenderer != null) {
-            hookFirstMethod(bgRenderer, new String[]{"draw"}, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam p) {
-                    if (!forcePhone()) return;
-                    Object cur = fieldOf(p.thisObject, "backgroundProgress");
-                    if (cur instanceof Float && ((Float) cur) < 1f) {
-                        setFloat(p.thisObject, "backgroundProgress", 1f);
-                        logOnce("force_bg_progress",
-                                "force: TaskbarBackgroundRenderer.backgroundProgress "
-                                        + cur + " -> 1");
+        // ⑤ Home 判定：桌面上有悬浮 Dock（OplusHotseat），ROM 会把任务栏图标淡出。
+        // 我们自绘的底色如果照画，就是一条白条压在 Dock 上。所以要知道「现在是不是在桌面」。
+        // 反射查 mActivity.hasBeenResumed() 不可靠（TaskbarActivityContext 上没有 mActivity 字段），
+        // 直接挂 Launcher 的 onResume/onPause —— 任务栏本来就跑在桌面进程里。
+        try {
+            Class<?> launcherCls = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.Launcher", cl);
+            if (launcherCls != null) {
+                XC_MethodHook homeOn = new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        setOnHome(true);
                     }
+                };
+                XC_MethodHook homeOff = new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        setOnHome(false);
+                    }
+                };
+                XposedBridge.hookAllMethods(launcherCls, "onResume", homeOn);
+                XposedBridge.hookAllMethods(launcherCls, "onPause", homeOff);
+                XposedBridge.hookAllMethods(launcherCls, "onStop", homeOff);
+                XposedBridge.log(TAG + "force: 已挂 Launcher.onResume/onPause 判定 Home");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 挂 Home 判定失败: " + t);
+        }
+
+        // ④ 窗口姿态：ROM 给任务栏窗口的 flags 里带着 FLAG_SLIPPERY(0x20000000)，
+        // 触摸事件会直接穿透到下面的应用（实测长按任务栏反而点开了设置里的列表项）。
+        // 同时 TaskbarBackgroundRenderer 在手机机型上算不出高度，底色整块不画。
+        // 这两件事都在 fixTaskbarWindow 里直接改窗口参数 + 自绘底色，不依赖 ROM 的分支。
+        final Class<?> taskbarCtx = findOptional(cl, "任务栏上下文",
+                "com.android.launcher3.taskbar.TaskbarActivityContext");
+        if (taskbarCtx != null) {
+            hookFirstMethod(taskbarCtx, new String[]{"init"}, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (!forcePhone()) return;
+                    fixTaskbarWindow(p.thisObject);
+                }
+            });
+            // 建完窗口后 ROM 还会调 updateWindowLayout（旋转 / 尺寸变化），每次顺手再校一遍
+            hookFirstMethod(taskbarCtx, new String[]{"updateWindowLayout"}, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (!forcePhone()) return;
+                    clearSlippery(p.thisObject);
                 }
             });
         }
@@ -1990,6 +2057,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 + fieldOf(mgr, "mTaskbarActivityContext")
                 + " contexts=" + fieldOf(mgr, "mTaskbarContexts"));
         attachUiController(mgr);
+        fixTaskbarWindow(fieldOf(mgr, "mTaskbarActivityContext"));
     }
 
     /**
@@ -2020,8 +2088,410 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /** 在整条继承链上按名字找方法（ROM 这些方法都是 private，getMethods 拿不到）。 */
-    private static java.lang.reflect.Method findDeclared(Object o, String name) {
+    /**
+     * 手机强制建栏后，把窗口调成「能摸、有底」。
+     *
+     * 两处 ROM 不管的地方：
+     *
+     * ① 触摸：`TaskbarActivityContext.init` 里 flags = `isTransientTaskbar() ? 0x20840028 : 0x20800008`，
+     *    两个都带 0x20000000（FLAG_SLIPPERY）——窗口画出来但触摸事件全部穿透给下面的应用。
+     *    实测长按任务栏，事件落到设置列表里，直接把某一项点开了。
+     *    正规做法是 `setTaskbarWindowTouchable(false)`，但那方法第一行就是 `wy.g1()` 特性闸，
+     *    手机上恒 false 直接 return，改不动。所以这里直接改 mWindowLayoutParams.flags 再 updateViewLayout。
+     *
+     * ② 底色：`TaskbarBackgroundRenderer.draw` 用 `TaskbarDragLayer.getBackgroundHeight()` 算高度，
+     *    而那个方法依赖 `mControllerCallbacks`（OplusTaskbarDragLayerController 才给它赋值），
+     *    手机这条链没接上 → 高度恒 0 → 一个像素都不画，图标干压在应用内容上。
+     *    这里不修那条链（改 ROM 内部状态风险大），直接给 DragLayer 挂个自绘 drawable：
+     *    只在窗口底部「任务栏带」内画圆角矩形，颜色取主题 background，跟随深浅色。
+     */
+    private static void fixTaskbarWindow(final Object ctx) {
+        if (ctx == null) return;
+        clearSlippery(ctx);
+        scheduleIconEnsure(ctx);
+        try {
+            final android.view.View drag = (android.view.View)
+                    XposedHelpers.callMethod(ctx, "getDragLayer");
+            if (drag == null) return;
+            sDragLayer = drag;
+            if (drag.getBackground() instanceof TaskbarBg) return;
+
+            drag.setBackground(new TaskbarBg(ctx, drag, taskbarBarColor(ctx),
+                    dp((android.content.Context) ctx, 28)));
+            XposedBridge.log(TAG + "force: 已接管任务栏窗口 —— 触摸区 + 自绘底色"
+                    + "（h=" + drag.getHeight() + " band=" + bandHeight(ctx, drag) + "）");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 接管任务栏窗口失败: "
+                    + android.util.Log.getStackTraceString(unwrap(t)));
+        }
+    }
+
+    /** 去掉 FLAG_SLIPPERY(0x20000000) 与 FLAG_NOT_TOUCHABLE(0x10)，让窗口真正收触摸。 */
+    private static void clearSlippery(Object ctx) {
+        try {
+            Object lp = fieldOf(ctx, "mWindowLayoutParams");
+            if (lp == null) return;
+            int flags = XposedHelpers.getIntField(lp, "flags");
+            int want = flags & ~0x20000000 & ~0x10;
+            if (want == flags) return;
+            XposedHelpers.setIntField(lp, "flags", want);
+            XposedHelpers.callMethod(ctx, "updateWindowLayout", "module_touchable");
+            XposedBridge.log(TAG + "force: 任务栏窗口 flags " + Integer.toHexString(flags)
+                    + " -> " + Integer.toHexString(want));
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 清 FLAG_SLIPPERY 失败: " + t);
+        }
+    }
+
+    /**
+     * 任务栏「可见带」的高度（px）。
+     *
+     * 悬浮（transient）任务栏的窗口高度是带高的 2 倍 —— 多出来那一半是留给胶囊上滑的行程，
+     * 实测 420 = 2 × 210，而 210 正好等于窗口给系统报的 navigationBars inset。
+     * 常驻任务栏窗口高度就等于带高。
+     *
+     * 注意：悬浮模式下窗口可能是 800 高（带 210 + 上滑行程），所以 h/2 只是个粗略兜底，
+     * 真正画底色时优先用 TaskbarView 的位置（见 {@link TaskbarBg#draw}）。
+     */
+    private static int bandHeight(Object ctx, android.view.View drag) {
+        int h = drag.getHeight();
+        if (h <= 0) return 0;
+        try {
+            Object r = XposedHelpers.callMethod(ctx, "isTransientTaskbar");
+            if (Boolean.TRUE.equals(r)) return h / 2;
+        } catch (Throwable ignored) {
+        }
+        return h;
+    }
+
+    /**
+     * 补一次图标提交。
+     *
+     * 手机强建任务栏时经常出现「窗口在、底色在，但一个图标都没有」：
+     * `OplusTaskbarModelCallbacks.commitItemsToUI()` 第一句是
+     * `if (mContext.isBindingItems()) { log("commitItemsToUI return isbinding"); return; }`
+     * —— 我们插在 setActivity 里建栏，正好撞在 Launcher 自己那一轮绑定中间，
+     * `mBindingItems` 被置 true 之后没人清，于是这次和以后每次提交都被吞掉，
+     * `OplusTaskbarView` 永远是 0 个子 View。
+     *
+     * 这里把标志按回 false 再手动调一次提交，图标就回来了。
+     */
+    private static void ensureTaskbarIcons(final Object ctx, String why) {
+        if (ctx == null) return;
+        try {
+            Object controllers = fieldOf(ctx, "mControllers");
+            Object vc = controllers == null ? null : fieldOf(controllers, "taskbarViewController");
+            Object view = vc == null ? null : fieldOf(vc, "mTaskbarView");
+            int kids = (view instanceof android.view.ViewGroup)
+                    ? ((android.view.ViewGroup) view).getChildCount() : -1;
+            if (kids > 0) {
+                logOnce("icons_ok", "force: 任务栏图标已就绪（" + kids + " 个）");
+                return;
+            }
+            Object cb = vc == null ? null : fieldOf(vc, "mModelCallbacks");
+            if (cb == null) {
+                XposedBridge.log(TAG + "force: 找不到 OplusTaskbarModelCallbacks（" + why + "）");
+                return;
+            }
+            setBool(ctx, "mBindingItems", false);
+            java.lang.reflect.Method m = findDeclared(cb, "commitItemsToUI");
+            if (m == null) {
+                XposedBridge.log(TAG + "force: 找不到 commitItemsToUI");
+                return;
+            }
+            m.setAccessible(true);
+            m.invoke(cb);
+            int after = (view instanceof android.view.ViewGroup)
+                    ? ((android.view.ViewGroup) view).getChildCount() : -1;
+            XposedBridge.log(TAG + "force: 补提交图标（" + why + "）" + kids + " -> " + after);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 补提交图标失败（" + why + "）: "
+                    + android.util.Log.getStackTraceString(unwrap(t)));
+        }
+    }
+
+    /** 建栏后按几个时间点补提交图标，避开 Launcher 自己的绑定窗口。 */
+    private static void scheduleIconEnsure(final Object ctx) {
+        // 同一个上下文只排一次队（fixTaskbarWindow 会被 init / setActivity 多次调到）
+        int id = System.identityHashCode(ctx);
+        if (sIconEnsureFor == id) return;
+        sIconEnsureFor = id;
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        long[] delays = {800, 2500, 6000};
+        for (final long d : delays) {
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!forcePhone()) return;
+                    ensureTaskbarIcons(ctx, "t+" + d);
+                }
+            }, d);
+        }
+    }
+
+    private static int sIconEnsureFor;
+
+    /**
+     * 找真正的任务栏视图（图标带），用来定位底色矩形。
+     *
+     * 优先走控制器：`mControllers.taskbarViewController.mTaskbarView` 才是 ROM 自己
+     * 往里塞图标的那一个。DragLayer 里还躺着一个空的 OplusTaskbarView 壳子
+     * （vis=INVISIBLE、kids=0），按类名扫会先撞上它，位置对但高度/内容都是假的。
+     */
+    private static android.view.View findTaskbarView(Object ctx, android.view.View root) {
+        try {
+            Object controllers = fieldOf(ctx, "mControllers");
+            Object vc = controllers == null ? null : fieldOf(controllers, "taskbarViewController");
+            Object v = vc == null ? null : fieldOf(vc, "mTaskbarView");
+            if (v instanceof android.view.View) return (android.view.View) v;
+        } catch (Throwable ignored) {
+        }
+        if (!(root instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup g = (android.view.ViewGroup) root;
+        android.view.View fallback = null;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            android.view.View c = g.getChildAt(i);
+            String n = c.getClass().getSimpleName();
+            if (n.endsWith("TaskbarView")) {
+                if (c instanceof android.view.ViewGroup
+                        && ((android.view.ViewGroup) c).getChildCount() > 0) {
+                    return c;
+                }
+                if (fallback == null) fallback = c;
+            }
+            android.view.View deep = findTaskbarView(ctx, c);
+            if (deep != null) return deep;
+        }
+        return fallback;
+    }
+
+    /** 自绘底色前几次打印一下来源，方便判断几何/透明度对不对。 */
+    private static int sBgLogs;
+    private static int sAlphaFixLogs;
+    /** bgAlpha 里算出来的「是否已收起」，draw 里顺手复用。 */
+    private static boolean sStashedNow;
+
+    /** 桌面（Launcher）是否在前台。由 Launcher.onResume/onPause 维护，见 hookPhoneForceCreate ⑤。 */
+    private static volatile boolean sOnHome;
+    /** 任务栏 DragLayer：Home 状态变化时让它重画一次底色。 */
+    private static volatile android.view.View sDragLayer;
+
+    private static void setOnHome(boolean on) {
+        if (sOnHome == on) return;
+        sOnHome = on;
+        android.view.View v = sDragLayer;
+        if (v != null) {
+            try {
+                v.postInvalidateOnAnimation();
+            } catch (Throwable ignored) {
+            }
+        }
+        logOnce(on ? "home_on" : "home_off", "force: Home 状态 -> " + on);
+    }
+
+    /** 桌面（Launcher）当前是否在前台。用它区分「在桌面」和「在应用里」。 */
+    private static boolean isLauncherResumed(Object ctx) {
+        return sOnHome;
+    }
+
+    /**
+     * 底色透明度。
+     *
+     * 优先用 ROM 自己的 `TaskbarDragLayer.mTaskbarBackgroundAlpha`（MultiProperty.mValue）：
+     * Home 收起、上滑收起、沉浸模式都是它在动，跟着它才不会有「任务栏藏了但白条还在」。
+     * 万一手机这条链没驱动它（恒 0），再用「是否已收起」兜底。
+     */
+    private static float bgAlpha(Object ctx, android.view.View drag) {
+        boolean stashed = false;
+        try {
+            Object controllers = fieldOf(ctx, "mControllers");
+            Object stash = controllers == null ? null
+                    : fieldOf(controllers, "taskbarStashController");
+            Object b = stash == null ? null : fieldOf(stash, "mIsStashed");
+            stashed = Boolean.TRUE.equals(b);
+        } catch (Throwable ignored) {
+        }
+        sStashedNow = stashed;
+
+        float rom = -1f;
+        try {
+            Object mpf = fieldOf(drag, "mTaskbarBackgroundAlpha");
+            if (mpf != null) {
+                Object prop = XposedHelpers.callMethod(mpf, "get", 0);
+                Object v = prop == null ? null : fieldOf(prop, "mValue");
+                if (v instanceof Float) rom = (Float) v;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        float a;
+        if (stashed) {
+            a = 0f;
+        } else if (isLauncherResumed(ctx)) {
+            // 桌面上 ROM 只留悬浮 Dock（OplusHotseat），任务栏图标本来就被淡掉了。
+            // 底色再画一条就是白条盖住 Dock，所以桌面上直接不画。
+            a = 0f;
+        } else if (rom >= 0f) {
+            a = Math.max(0f, Math.min(1f, rom));
+            if (a <= 0.01f) a = 1f;   // ROM 没驱动这个值时的兜底
+        } else {
+            a = 1f;
+        }
+
+        if (sBgLogs < 4) {
+            sBgLogs++;
+            StringBuilder sb = new StringBuilder();
+            sb.append("force: 底色 h=").append(drag.getHeight())
+                    .append(" romAlpha=").append(rom).append(" stashed=").append(stashed)
+                    .append(" -> ").append(a).append(" | 子视图:");
+            if (drag instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) drag;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    android.view.View c = g.getChildAt(i);
+                    sb.append("\n  ").append(i).append(' ')
+                            .append(c.getClass().getSimpleName())
+                            .append(' ').append(c.getTop()).append("..").append(c.getBottom())
+                            .append(" a=").append(c.getAlpha())
+                            .append(" vis=").append(c.getVisibility())
+                            .append(" kids=").append(c instanceof android.view.ViewGroup
+                            ? ((android.view.ViewGroup) c).getChildCount() : -1);
+                    if (c instanceof android.view.ViewGroup) {
+                        android.view.ViewGroup cg = (android.view.ViewGroup) c;
+                        for (int j = 0; j < cg.getChildCount(); j++) {
+                            android.view.View d = cg.getChildAt(j);
+                            sb.append("\n      - ").append(j).append(' ')
+                                    .append(d.getClass().getSimpleName())
+                                    .append(' ').append(d.getTop()).append("..").append(d.getBottom())
+                                    .append(" a=").append(d.getAlpha())
+                                    .append(" vis=").append(d.getVisibility())
+                                    .append(" kids=").append(d instanceof android.view.ViewGroup
+                                    ? ((android.view.ViewGroup) d).getChildCount() : -1);
+                        }
+                    }
+                }
+            }
+            XposedBridge.log(TAG + sb);
+        }
+        return a;
+    }
+
+    private static float dp(android.content.Context c, float v) {
+        return v * c.getResources().getDisplayMetrics().density;
+    }
+
+    /** 底色：取主题 background（深浅色自动跟随），压到 ~92% 不透明。 */
+    private static int taskbarBarColor(Object ctx) {
+        int color = 0xFFF2F2F2;
+        try {
+            android.content.Context c = (android.content.Context) ctx;
+            android.util.TypedValue tv = new android.util.TypedValue();
+            if (c.getTheme().resolveAttribute(android.R.attr.colorBackground, tv, true)) {
+                color = tv.resourceId != 0 ? c.getColor(tv.resourceId) : tv.data;
+            }
+        } catch (Throwable ignored) {
+        }
+        return (color & 0x00FFFFFF) | 0xEB000000;
+    }
+
+    /**
+     * 任务栏自绘底色：只在窗口底部那条带里画一个「上圆角、下贴边」的矩形。
+     *
+     * 为什么不直接用 ROM 的 TaskbarBackgroundRenderer：那条路在手机上高度恒 0（见 fixTaskbarWindow ②）；
+     * 也不画整块矩形（会盖住窗口上半部分的透明区）。
+     */
+    private static final class TaskbarBg extends android.graphics.drawable.Drawable {
+        private final Object ctx;
+        private final android.view.View drag;
+        private final android.graphics.Paint paint = new android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path path = new android.graphics.Path();
+        private final float radius;
+
+        TaskbarBg(Object ctx, android.view.View drag, int color, float radius) {
+            this.ctx = ctx;
+            this.drag = drag;
+            this.radius = radius;
+            paint.setColor(color);
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            int w = b.width(), h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            float alpha = bgAlpha(ctx, drag);
+            if (alpha <= 0.01f) return;
+
+            // 手机强建的任务栏错过了一次「Home → 应用」的状态切换，
+            // ROM 的 TaskbarLauncherStateController 把 TaskbarView 的 alpha 停在 0（Home 那份），
+            // 于是窗口在、底色在，图标却整排透明。不在桌面时按回 1，桌面仍然交给 ROM 淡出。
+            if (!sStashedNow) {
+                android.view.View barV = findTaskbarView(ctx, drag);
+                if (barV != null && barV.getAlpha() < 1f) {
+                    barV.setAlpha(1f);
+                    if (sAlphaFixLogs < 3) {
+                        sAlphaFixLogs++;
+                        XposedBridge.log(TAG + "force: 图标容器 alpha 0 -> 1（不在桌面）");
+                    }
+                }
+            }
+
+            // 底色只铺「图标带」：优先用 TaskbarView 的真实位置，
+            // 拿不到才退回按窗口高度猜（悬浮窗口 800 高、带只有 210，猜会多画一大截）。
+            float top, bottom;
+            android.view.View bar = findTaskbarView(ctx, drag);
+            if (bar != null && bar.getHeight() > 0) {
+                top = bar.getTop() + bar.getTranslationY();
+                bottom = bar.getBottom() + bar.getTranslationY();
+                // TaskbarView 可能被压在窗口下沿之外（收起状态），裁进画布
+                if (bottom <= 0 || top >= h) return;
+                top = Math.max(top, 0);
+                bottom = Math.min(bottom, h);
+            } else {
+                int band = bandHeight(ctx, drag);
+                if (band <= 0) band = h;
+                top = h - Math.min(band, h);
+                bottom = h;
+            }
+            if (bottom - top < 2) return;
+
+            float r = Math.min(radius, (bottom - top) / 2f);
+            path.reset();
+            path.moveTo(0, bottom);
+            path.lineTo(0, top + r);
+            path.quadTo(0, top, r, top);
+            path.lineTo(w - r, top);
+            path.quadTo(w, top, w, top + r);
+            path.lineTo(w, bottom);
+            path.close();
+            int saved = paint.getAlpha();
+            paint.setAlpha(Math.round(saved * alpha));
+            canvas.save();
+            canvas.clipRect(0, top, w, bottom);
+            canvas.drawPath(path, paint);
+            canvas.restore();
+            paint.setAlpha(saved);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter cf) {
+            paint.setColorFilter(cf);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /** 在整条继承链上按名字找方法（ROM 这些方法都是 private，getMethods 拿不到）。 */    private static java.lang.reflect.Method findDeclared(Object o, String name) {
         for (Class<?> c = o.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
             for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
                 if (name.equals(m.getName())) return m;
@@ -2555,7 +3025,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             }
                         } catch (Throwable ignored) { }
                     }
-                    final int mine = transientMode();
+                    final int mine = effectiveTransient();
                     if (mine >= 0) {
                         final boolean floating = mine != Cfg.TRANSIENT_PERSISTENT;
                         logTransientCall(mine, floating);
@@ -2697,7 +3167,7 @@ public class MainHook implements IXposedHookLoadPackage {
                                     + XposedHelpers.callStaticMethod(dc, "getNavigationMode",
                                     p.args[0]));
                         } catch (Throwable ignored) { }
-                        final int mine = transientMode();
+                        final int mine = effectiveTransient();
                         if (mine == Cfg.TRANSIENT_UNSET) return;
                         final boolean floating = mine != Cfg.TRANSIENT_PERSISTENT;
                         if (!Boolean.valueOf(floating).equals(orig)) {

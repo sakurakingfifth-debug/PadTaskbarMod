@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
         // 关于：GitHub 直接开浏览器，「软件更新」是独立页
         ui.onOpenGithub = { openUrl(Update.GITHUB_URL) }
         ui.onOpenUpdate = { startActivity(Intent(this, UpdateActivity::class.java)) }
+        ui.onOpenTaskbarSettings = { openTaskbarSettings() }
 
         ui.onReset = {
             ui.enabled = false
@@ -347,6 +348,49 @@ class MainActivity : ComponentActivity() {
             )
         } catch (ignored: Throwable) {
         }
+    }
+
+    /**
+     * 打开系统自带的「任务栏」设置页。
+     *
+     * 这一页是桌面 APK 里的 `LauncherTaskbarSettingActivity`，里面就是
+     * 「应用内显示任务栏」「任务栏显示方式（悬浮 / 常驻）」「任务栏显示内容」这些开关。
+     *
+     * 手机上 ROM 不会在「桌面设置」里给入口（那是 Pad 机型的菜单），但这页本身没被裁掉。
+     * 它带 `com.oplus.permission.safe.SECURITY` 保护，普通 startActivity 会被拦
+     * （日志里是 Permission Denial: ... requires com.oplus.permission.safe.SECURITY），
+     * 所以先用 root 的 `am start`，不行再退回普通调用。
+     * 类名按桌面版本依次试。
+     */
+    private fun openTaskbarSettings() {
+        val names = listOf(
+            "com.android.launcher.settings.LauncherTaskbarSettingActivity",
+            "com.android.launcher.settings.TaskbarSettingActivity",
+            "com.android.launcher.settings.SettingsActivity"
+        )
+        Thread {
+            for (name in names) {
+                if (su("am start -n " + Cfg.LAUNCHER_PKG + "/" + name) == 0) return@Thread
+            }
+            var ok = false
+            for (name in names) {
+                try {
+                    startActivity(
+                        Intent().apply {
+                            component = ComponentName(Cfg.LAUNCHER_PKG, name)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                    ok = true
+                    break
+                } catch (t: Throwable) {
+                    // 没这个类，或被安全权限拦住，换下一个
+                }
+            }
+            if (!ok) {
+                runOnUiThread { ui.message = getString(R.string.toast_tb_settings_missing) }
+            }
+        }.start()
     }
 
     private fun openLauncherAppInfo() {
