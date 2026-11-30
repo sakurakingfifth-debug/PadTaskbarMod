@@ -9,6 +9,7 @@
     <string name="theme_expressive">Material 3 Expressive</string>
     <string name="theme_pui">PUI Themed</string>
     <string name="section_appearance">Appearance</string>
+    <string name="section_entry">Entry</string>
     <string name="section_features">Features</string>
     <string name="section_actions">Actions</string>
     <string name="dock_glow_title">Dock touch glow</string>

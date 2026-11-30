@@ -359,18 +359,6 @@ private fun PuiPageSize(ui: UiState, scroll: androidx.compose.foundation.ScrollS
                 showDivider = false
             ) { ui.radius = it }
         }
-
-        // 手机上没有 ROM 的「桌面设置 → 任务栏」入口，但那一页可以直接拉起，
-        // 里面就是「任务栏显示方式（悬浮 / 常驻）」这些开关。
-        if (ui.forcePhone) {
-            PuiGroup(title = null) {
-                PuiNavRow(
-                    iconRes = R.drawable.ic_taskbar_rows,
-                    title = stringResource(R.string.tb_settings_title),
-                    showDivider = false
-                ) { ui.onOpenTaskbarSettings?.invoke() }
-            }
-        }
     }
 }
 
@@ -389,6 +377,18 @@ private fun PuiPageMore(ui: UiState, scroll: androidx.compose.foundation.ScrollS
 
         PuiGroup(title = stringResource(R.string.theme_title)) {
             PuiThemePicker(ui)
+        }
+
+        // 手机上没有 ROM 的「桌面设置 → 任务栏」入口，但那一页可以直接拉起，
+        // 里面就是「任务栏显示方式（悬浮 / 常驻）」这些开关。
+        if (ui.forcePhone) {
+            PuiGroup(title = stringResource(R.string.section_entry)) {
+                PuiNavRow(
+                    iconRes = R.drawable.ic_taskbar_rows,
+                    title = stringResource(R.string.tb_settings_title),
+                    showDivider = false
+                ) { ui.onOpenTaskbarSettings?.invoke() }
+            }
         }
 
         PuiGroup(title = stringResource(R.string.section_features)) {

@@ -9,6 +9,7 @@
     <string name="theme_expressive">Material 3 Expressive</string>
     <string name="theme_pui">PUI Themed 风格</string>
     <string name="section_appearance">外观</string>
+    <string name="section_entry">入口</string>
     <string name="section_features">功能</string>
     <string name="section_actions">操作</string>
     <string name="dock_glow_title">Dock 栏触点光效</string>

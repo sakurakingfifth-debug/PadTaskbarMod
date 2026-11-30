@@ -307,15 +307,6 @@ private fun PageSize(ui: UiState, scroll: ScrollState, topPad: Dp) {
                 max = Cfg.RADIUS_MAX
             ) { ui.radius = it }
         }
-
-        // 手机上 ROM 不会在「桌面设置」里给出任务栏入口，但那一页本身是可以直接打开的：
-        // 里面正好有「任务栏显示方式（悬浮 / 常驻）」这些开关，用户就是在这儿找它的。
-        if (ui.forcePhone) {
-            NavCard(
-                icon = R.drawable.ic_taskbar_rows,
-                title = stringResource(R.string.tb_settings_title)
-            ) { ui.onOpenTaskbarSettings?.invoke() }
-        }
     }
 }
 
@@ -333,6 +324,16 @@ private fun PageMore(ui: UiState, scroll: ScrollState, topPad: Dp) {
         PageTitle(stringResource(R.string.page_more))
 
         ThemeCard(ui)
+
+        // 手机上 ROM 不会在「桌面设置」里给出任务栏入口，但那一页本身是可以直接打开的：
+        // 里面正好有「任务栏显示方式（悬浮 / 常驻）」这些开关，用户就是在这儿找它的。
+        if (ui.forcePhone) {
+            SectionHeader(stringResource(R.string.section_entry))
+            NavCard(
+                icon = R.drawable.ic_taskbar_rows,
+                title = stringResource(R.string.tb_settings_title)
+            ) { ui.onOpenTaskbarSettings?.invoke() }
+        }
 
         // 「常驻任务栏」开关已删掉（2.95）：任务栏显示方式完全交给系统桌面自己的
         // 任务栏设置页，从上面的「任务栏设置」卡片进去就能切常驻 / 悬浮。
