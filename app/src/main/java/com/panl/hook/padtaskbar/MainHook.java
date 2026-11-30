@@ -212,12 +212,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 if (sApp != null) {
                     final android.content.ContentResolver cr = sApp.getContentResolver();
-                    // 先读系统桌面自己那一页写的键（悬浮 = 1 / 常驻 = 0），
-                    // 读不到才用模块旧版本留下的值兜底。
+                    // 只认系统桌面自己那一页写的键（悬浮 = 1 / 常驻 = 0）。
+                    // 模块自己的 padtaskbar_transient 已废弃，绝不能再拿它盖掉系统设置。
                     int m = readInt(cr, Cfg.K_ROM_TRANSIENT);
-                    if (m != Cfg.TRANSIENT_FLOATING && m != Cfg.TRANSIENT_PERSISTENT) {
-                        m = readInt(cr, Cfg.K_TRANSIENT);
-                    }
                     if (m != Cfg.TRANSIENT_FLOATING && m != Cfg.TRANSIENT_PERSISTENT) {
                         m = Cfg.TRANSIENT_UNSET;
                     }
