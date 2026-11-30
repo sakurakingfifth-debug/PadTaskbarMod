@@ -326,7 +326,6 @@ private fun PuiPageSize(ui: UiState, scroll: androidx.compose.foundation.ScrollS
                 checked = ui.forcePhone,
                 onChange = {
                     ui.forcePhone = it
-                    if (it) ui.persistent = true   // 手机上只能常驻
                 },
                 showDivider = true
             )
@@ -394,16 +393,7 @@ private fun PuiPageMore(ui: UiState, scroll: androidx.compose.foundation.ScrollS
         }
 
         PuiGroup(title = stringResource(R.string.section_features)) {
-            PuiSwitchRow(
-                icon = PuiIcon.Phone,
-                title = stringResource(R.string.persistent_title),
-                subtitle = stringResource(R.string.persistent_summary),
-                // 手机上（强制开启任务栏）没有「上滑呼出」手势通道，悬浮布局会把整条
-                // 任务栏藏在屏幕外，所以强制常驻，开关跟着一起锁死。
-                checked = ui.persistent || ui.forcePhone,
-                onChange = { if (!ui.forcePhone) ui.persistent = it },
-                showDivider = true
-            )
+            // 「常驻任务栏」开关已删掉（2.95）：显示方式交给系统桌面自己的任务栏设置页
             PuiSwitchRow(
                 icon = PuiIcon.Split,
                 title = stringResource(R.string.handle_title),

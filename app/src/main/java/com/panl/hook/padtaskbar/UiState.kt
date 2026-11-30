@@ -16,13 +16,6 @@ class UiState {
     var forcePhone by mutableStateOf(false)
     var hideHandle by mutableStateOf(false)
     /**
-     * 任务栏常驻：true = 应用内始终显示整条通栏任务栏，false = 跟随系统的悬浮样式。
-     *
-     * 写的是模块自己的 [Cfg.K_TRANSIENT]；桌面进程里由 `DisplayController.isTransientTaskbar`
-     * 的 hook 读这个值决定用哪套布局，所以要重启桌面才生效。
-     */
-    var persistent by mutableStateOf(false)
-    /**
      * 是否隐藏本应用的桌面图标。
      *
      * 和别的开关不同，它**不走 Settings、也不需要「保存」**：直接改 `LauncherAlias`

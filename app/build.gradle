@@ -9,8 +9,8 @@ android {
         applicationId = 'com.panl.hook.padtaskbar'
         minSdk = 36
         targetSdk = 37
-        versionCode = 195
-        versionName = '2.94'
+        versionCode = 196
+        versionName = '2.95'
     }
 
     compileOptions {

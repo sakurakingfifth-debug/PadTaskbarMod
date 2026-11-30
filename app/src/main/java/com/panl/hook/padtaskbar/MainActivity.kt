@@ -68,7 +68,6 @@ class MainActivity : ComponentActivity() {
             ui.hideHandle = false
             ui.blur = false
             ui.dockGlow = Cfg.DEF_DOCK_GLOW == 1
-            ui.persistent = false
             ui.height = Cfg.DEF_HEIGHT
             ui.icon = Cfg.DEF_ICON
             ui.touch = Cfg.DEF_TOUCH
@@ -144,13 +143,6 @@ class MainActivity : ComponentActivity() {
         ui.forcePhone = geti(Cfg.K_FORCE_PHONE, 0) == 1
         ui.hideHandle = geti(Cfg.K_HIDE_HANDLE, 0) == 1
         ui.hideIcons = !isLauncherIconEnabled()
-        // 没设置过就跟随系统自己的键（17.5.5 的 Pad 设置页已经不显示这一项，但值还在）
-        val mode = geti(Cfg.K_TRANSIENT, Cfg.TRANSIENT_UNSET)
-        ui.persistent = if (mode == Cfg.TRANSIENT_PERSISTENT || mode == Cfg.TRANSIENT_FLOATING) {
-            mode == Cfg.TRANSIENT_PERSISTENT
-        } else {
-            geti(Cfg.K_ROM_TRANSIENT, Cfg.TRANSIENT_FLOATING) == Cfg.TRANSIENT_PERSISTENT
-        }
         ui.blur = geti(Cfg.K_BLUR, 0) == 1
         ui.dockGlow = geti(Cfg.K_DOCK_GLOW, Cfg.DEF_DOCK_GLOW) == 1
         ui.height = Cfg.clamp(geti(Cfg.K_HEIGHT, Cfg.DEF_HEIGHT))
@@ -166,10 +158,12 @@ class MainActivity : ComponentActivity() {
     /**
      * 修一次 ROM 侧的入口开关。
      *
-     * `enable_launcher_tools_longpress_entry` / `..._transient_entry` 都是 Settings.System、
-     * 默认 1，但 ROM 在升级/数据迁移后会把它们写成 0 —— 表现就是长按桌面图标的菜单里
-     * 少了「任务栏设置」，上滑也不再出悬浮任务栏。这里只在「手机强制开启任务栏」打开时
-     * 把它们写回 1（没有写设置权限就跳过，不打扰用户）。
+     * `enable_launcher_tools_longpress_entry` 是 Settings.System、默认 1，但 ROM 在
+     * 升级/数据迁移后会把它写成 0 —— 表现就是长按桌面图标的菜单里少了「任务栏设置」。
+     * 这里只在「手机强制开启任务栏」打开时把它写回 1（没有写设置权限就跳过，不打扰用户）。
+     *
+     * 注意不要碰 `enable_launcher_tools_transient_entry`：那个键就是「任务栏显示方式」本身，
+     * 归系统桌面的任务栏设置页管，模块一旦写它就会把用户选好的样式盖回去。
      */
     private fun repairTaskbarEntries() {
         if (!ui.forcePhone) return
@@ -177,7 +171,6 @@ class MainActivity : ComponentActivity() {
         Thread {
             try {
                 if (geti(Cfg.K_TOOLS_LONG_PRESS, 1) != 1) put(Cfg.K_TOOLS_LONG_PRESS, 1)
-                if (geti(Cfg.K_TOOLS_TRANSIENT, 1) != 1) put(Cfg.K_TOOLS_TRANSIENT, 1)
             } catch (t: Throwable) {
                 // 修不上就算了，别影响设置页
             }
@@ -196,17 +189,12 @@ class MainActivity : ComponentActivity() {
         val rdOn = ui.radiusOn
         val rd = ui.radius
         val theme = ui.theme.key
-        val persistent = ui.persistent
 
         Thread {
             var ok = put(Cfg.K_HEIGHT, h) and put(Cfg.K_ICON, i) and put(Cfg.K_TOUCH, t)
             ok = ok and put(Cfg.K_ENABLED, if (en) 1 else 0)
             ok = ok and put(Cfg.K_FORCE_PHONE, if (force) 1 else 0)
             ok = ok and put(Cfg.K_HIDE_HANDLE, if (hide) 1 else 0)
-            ok = ok and put(
-                Cfg.K_TRANSIENT,
-                if (persistent) Cfg.TRANSIENT_PERSISTENT else Cfg.TRANSIENT_FLOATING
-            )
             ok = ok and put(Cfg.K_BLUR, if (blur) 1 else 0)
             ok = ok and put(Cfg.K_DOCK_GLOW, if (dockGlow) 1 else 0)
             ok = ok and put(Cfg.K_RADIUS_DOCK_ON, if (rdOn) 1 else 0)
@@ -219,7 +207,6 @@ class MainActivity : ComponentActivity() {
             if (force) {
                 ok = ok and put(Cfg.K_LAUNCHER_TASKBAR, 1)
                 ok = ok and put(Cfg.K_TOOLS_LONG_PRESS, 1)
-                ok = ok and put(Cfg.K_TOOLS_TRANSIENT, 1)
             }
 
             if (!ok) {

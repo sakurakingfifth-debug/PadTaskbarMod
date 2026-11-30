@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.94 (195)";
+    private static final String VERSION = "v2.95 (196)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -113,6 +113,7 @@ public class MainHook implements IXposedHookLoadPackage {
         StringBuilder sb = new StringBuilder();
         sb.append(runHook("Config", cl, this::hookConfig) ? "config=ok " : "config=FAIL ");
         sb.append(runHook("Persistent", cl, this::hookPersistent) ? "persist=ok " : "persist=FAIL ");
+        sb.append(runHook("DestroyGuard", cl, this::hookTaskbarDestroyGuard) ? "destroy=ok " : "destroy=FAIL ");
         sb.append(runHook("SettingsPage", cl, this::hookSettingsPage) ? "settings=ok " : "settings=skip ");
         sb.append(runHook("Size", cl, this::hookSize) ? "size=ok " : "size=FAIL ");
         sb.append(runHook("PhoneForce", cl, this::hookPhoneForce) ? "phone=ok " : "phone=FAIL ");
@@ -180,9 +181,9 @@ public class MainHook implements IXposedHookLoadPackage {
     /**
      * 当前生效的「任务栏显示方式」：1 = 悬浮，0 = 常驻，-1 = 不知道（跟随 ROM）。
      *
-     * 取值顺序：模块自己的设置 → 系统残留的 `enable_launcher_tools_transient_entry`。
-     * 后者是 17.5.5 里唯一还在的官方键（Pad 设置页不显示，但值仍在），
-     * 模块没设置过时跟随它，避免把用户之前在别处设过的值盖掉。
+     * 2.95 起「任务栏显示方式」完全交给系统桌面自己的任务栏设置页：
+     * `enable_launcher_tools_transient_entry` 是那一页写的键，模块只读不写。
+     * 模块旧版本留下的 `padtaskbar_transient` 只在这个键读不到时兜底。
      *
      * 500ms 节流；值一变就顺手推给任务栏状态机。
      */
@@ -211,9 +212,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 if (sApp != null) {
                     final android.content.ContentResolver cr = sApp.getContentResolver();
-                    int m = readInt(cr, Cfg.K_TRANSIENT);
+                    // 先读系统桌面自己那一页写的键（悬浮 = 1 / 常驻 = 0），
+                    // 读不到才用模块旧版本留下的值兜底。
+                    int m = readInt(cr, Cfg.K_ROM_TRANSIENT);
                     if (m != Cfg.TRANSIENT_FLOATING && m != Cfg.TRANSIENT_PERSISTENT) {
-                        m = readInt(cr, Cfg.K_ROM_TRANSIENT);
+                        m = readInt(cr, Cfg.K_TRANSIENT);
                     }
                     if (m != Cfg.TRANSIENT_FLOATING && m != Cfg.TRANSIENT_PERSISTENT) {
                         m = Cfg.TRANSIENT_UNSET;
@@ -231,6 +234,11 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
         return sTransientMode;
+    }
+
+    /** 让「显示方式」缓存立刻失效：系统设置页刚写完键就触发重建，别让重建读到旧值。 */
+    private static void invalidateTransientCache() {
+        sTransientModeAt = 0L;
     }
 
     /** 依次在 System / Secure / Global 里找一个整数值，都没有就返回 -1。 */
@@ -1575,22 +1583,14 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * 真正生效的「任务栏显示方式」。
+     * 真正生效的「任务栏显示方式」—— 只决定 ROM 建哪套布局。
      *
-     * 手机上（我们强建出来的任务栏）没有 ROM 的「从底部上滑呼出」手势通道：
-     * 悬浮布局会把任务栏整条藏在窗口下沿之外，而没有任何东西能把它拉上来 ——
-     * 表现就是「设了悬浮，任务栏彻底不见了」。
-     * 所以手机上无论设置里选什么，都按常驻布局建栏，保证任务栏一定看得见。
+     * 2.95 起模块不再自己发明样式：系统桌面「设置 → 任务栏 → 任务栏显示方式」
+     * 选的是常驻还是悬浮，ROM 就建哪套布局，模块一个像素都不改。
+     * 手机上唯一要做的是让这两套布局都能在 displayId 0 上建出来。
      */
     private static int effectiveTransient() {
-        final int mine = transientMode();
-        if (mine != Cfg.TRANSIENT_UNSET && mine != Cfg.TRANSIENT_PERSISTENT
-                && forcePhone() && isPhoneDevice()) {
-            logOnce("phone_force_persistent",
-                    "手机没有上滑呼出手势，悬浮布局会整条藏在屏幕外，按常驻建栏");
-            return Cfg.TRANSIENT_PERSISTENT;
-        }
-        return mine;
+        return transientMode();
     }
 
     private static boolean forcePhone() {
@@ -1905,6 +1905,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(otm2, "recreateTaskbar", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam p) {
+                        // 系统设置页刚写完键就触发重建，模块这边还在 500ms 节流窗口里，
+                        // 读到的是旧值 —— 重建出来的还是老样式。重建前先让缓存失效。
+                        invalidateTransientCache();
                         XposedBridge.log(TAG + "diag recreateTaskbar 进入 profile=" + p.args[0]
                                 + " reason=" + p.args[1] + " animate=" + p.args[2]
                                 + " K0=" + k0Value() + " unlocked="
@@ -1936,6 +1939,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(otm2, "destroyExistingTaskbar", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam p) {
+                        invalidateTransientCache();
                         XposedBridge.log(TAG + "diag destroyExistingTaskbar reason=" + p.args[0]
                                 + " flag=" + p.args[1] + " 现有="
                                 + fieldOf(p.thisObject, "mTaskbarActivityContext"));
@@ -2114,10 +2118,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     XposedHelpers.callMethod(ctx, "getDragLayer");
             if (drag == null) return;
             sDragLayer = drag;
+            scheduleFitWindow(ctx, drag);
             if (drag.getBackground() instanceof TaskbarBg) return;
 
-            drag.setBackground(new TaskbarBg(ctx, drag, taskbarBarColor(ctx),
-                    dp((android.content.Context) ctx, 28)));
+            drag.setBackground(new TaskbarBg(ctx, drag));
             XposedBridge.log(TAG + "force: 已接管任务栏窗口 —— 触摸区 + 自绘底色"
                     + "（h=" + drag.getHeight() + " band=" + bandHeight(ctx, drag) + "）");
         } catch (Throwable t) {
@@ -2125,6 +2129,70 @@ public class MainHook implements IXposedHookLoadPackage {
                     + android.util.Log.getStackTraceString(unwrap(t)));
         }
     }
+
+    /**
+     * 把任务栏窗口收成「内容那么高」，消掉窗口上方的触摸死区。
+     *
+     * 手机上强建出来的任务栏窗口比真正画出来的东西高一大截：
+     * - 常驻布局窗口 420，只有底下 210 是图标带；
+     * - 悬浮布局窗口 800，只有中间 294 是胶囊，上下都是 ROM 给「上滑呼出」留的手势区。
+     *
+     * 窗口是 NAVIGATION_BAR_PANEL + FLAG_NOT_TOUCH_MODAL，落在窗口矩形内的触摸不会再传给
+     * 下面的应用 —— 于是窗口上方那一大片成了死区：应用底部点什么都没反应。ROM 在 Pad 上
+     * 没这问题，因为那块手势区真的能上滑呼出任务栏；手机没有这条手势链，留着纯是死区。
+     *
+     * 所以只窗口矩形跟着内容收，**样式本身一个像素都不动**：图标尺寸、胶囊底色、圆角、
+     * 收起动画全部还是 ROM 原版。
+     */
+    private static void scheduleFitWindow(final Object ctx, final android.view.View drag) {
+        if (!forcePhone() || !isPhoneDevice()) return;
+        final boolean floating = transientMode() == Cfg.TRANSIENT_FLOATING;
+        Runnable r = new Runnable() {
+            private int tries;
+
+            @Override
+            public void run() {
+                try {
+                    if (sFitDrag == drag) return;      // 同一个窗口只收一次
+                    android.view.View bar = findTaskbarView(ctx, drag);
+                    if (bar == null || bar.getHeight() <= 0 || drag.getWidth() <= 0) {
+                        if (tries++ < 25) drag.postDelayed(this, 200);
+                        return;
+                    }
+                    Object lp = fieldOf(ctx, "mWindowLayoutParams");
+                    if (lp == null) return;
+                    final int cur = XposedHelpers.getIntField(lp, "height");
+                    final int barH = bar.getHeight();
+                    // 悬浮：ROM 会让胶囊底边离窗口底边留一段（手势区）。这个留白必须在
+                    // 改高度之前量，改完布局会重排，再量就是 0 了。
+                    final int gap = floating ? Math.max(0, cur - bar.getBottom()) : 0;
+                    final int wantH = barH + gap;
+                    if (wantH <= 0 || wantH == cur) return;
+                    sFitDrag = drag;
+                    XposedHelpers.setIntField(lp, "height", wantH);
+                    XposedHelpers.callMethod(ctx, "updateWindowLayout", "module_fit_height");
+                    XposedBridge.log(TAG + "force: 任务栏窗口高度 " + cur + " -> " + wantH
+                            + "（barH=" + barH + " gap=" + gap + " "
+                            + (floating ? "悬浮" : "常驻") + "，消触摸死区）");
+                    drag.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            android.view.View v = findTaskbarView(ctx, drag);
+                            XposedBridge.log(TAG + "force: 收窗口后 dragH=" + drag.getHeight()
+                                    + " bar=" + (v == null ? "null"
+                                    : v.getTop() + ".." + v.getBottom()));
+                        }
+                    }, 1200);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "force: 收窗口高度失败: " + t);
+                }
+            }
+        };
+        drag.postDelayed(r, 500);
+    }
+
+    /** 已经收过高度的 DragLayer（每次重建任务栏都是新 View，天然重置）。 */
+    private static volatile android.view.View sFitDrag;
 
     /** 去掉 FLAG_SLIPPERY(0x20000000) 与 FLAG_NOT_TOUCHABLE(0x10)，让窗口真正收触摸。 */
     private static void clearSlippery(Object ctx) {
@@ -2265,14 +2333,24 @@ public class MainHook implements IXposedHookLoadPackage {
         return fallback;
     }
 
-    /** 自绘底色前几次打印一下来源，方便判断几何/透明度对不对。 */
-    private static int sBgLogs;
+    /** 图标 alpha 自愈的日志上限。 */
     private static int sAlphaFixLogs;
-    /** bgAlpha 里算出来的「是否已收起」，draw 里顺手复用。 */
-    private static boolean sStashedNow;
+    /** 任务栏绘制诊断日志上限。 */
+    private static int sDrawLogs;
+    /** 悬浮收起判据改写日志上限。 */
+    private static int sStashLogs;
 
-    /** 桌面（Launcher）是否在前台。由 Launcher.onResume/onPause 维护，见 hookPhoneForceCreate ⑤。 */
-    private static volatile boolean sOnHome;
+    /** ROM 的 TaskbarStashController 实例，来自 StatePropertyHolder.setState 的 this$0。 */
+    private static volatile Object sStashCtrl;
+
+    /**
+     * 桌面（Launcher）是否在前台。由 Launcher.onResume/onPause 维护，见 hookPhoneForceCreate ⑤。
+     *
+     * 默认 true：模块只跑在桌面进程里，进程起来的那一刻用户就在桌面上。
+     * 建栏比 onResume 早，默认 false 的话第一次收起判断会被算成「在应用里」，
+     * 结果一开机桌面上就多出一条任务栏压着悬浮 Dock。
+     */
+    private static volatile boolean sOnHome = true;
     /** 任务栏 DragLayer：Home 状态变化时让它重画一次底色。 */
     private static volatile android.view.View sDragLayer;
 
@@ -2286,7 +2364,26 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
         }
+        // 悬浮布局：ROM 只在「底部上滑」那一下重算收起状态，手机没有这条手势，
+        // 所以 Home ↔ 应用切换时主动让它按当前 flags 再算一次，栏才会跟着收起/展开。
+        // 只动收起时机，样式和尺寸仍然全用 ROM 原版。
+        if (forcePhone() && isPhoneDevice() && transientMode() == Cfg.TRANSIENT_FLOATING) {
+            reapplyStash();
+        }
         logOnce(on ? "home_on" : "home_off", "force: Home 状态 -> " + on);
+    }
+
+    /** 让 ROM 用当前的 flags 重新算一遍收起状态（带动画）。 */
+    private static void reapplyStash() {
+        final Object ctrl = sStashCtrl;
+        if (ctrl == null) return;
+        try {
+            Object st = fieldOf(ctrl, "mState");
+            if (!(st instanceof Long)) return;
+            XposedHelpers.callMethod(ctrl, "applyState", ((Long) st).longValue());
+        } catch (Throwable t) {
+            logOnce("reapply_fail", "force: 重算收起状态失败 " + t);
+        }
     }
 
     /** 桌面（Launcher）当前是否在前台。用它区分「在桌面」和「在应用里」。 */
@@ -2295,203 +2392,91 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * 底色透明度。
+     * 任务栏是否已收起（ROM 状态机里的 `mIsStashed`）。
      *
-     * 优先用 ROM 自己的 `TaskbarDragLayer.mTaskbarBackgroundAlpha`（MultiProperty.mValue）：
-     * Home 收起、上滑收起、沉浸模式都是它在动，跟着它才不会有「任务栏藏了但白条还在」。
-     * 万一手机这条链没驱动它（恒 0），再用「是否已收起」兜底。
+     * 只为「图标 alpha 自愈」判断用：收起时任务栏本来就该是透明的，
+     * 这时候去把 alpha 顶回 1 会把一条图标压在屏幕上。
      */
-    private static float bgAlpha(Object ctx, android.view.View drag) {
-        boolean stashed = false;
+    private static boolean isStashedNow(Object ctx) {
         try {
-            Object controllers = fieldOf(ctx, "mControllers");
-            Object stash = controllers == null ? null
-                    : fieldOf(controllers, "taskbarStashController");
+            Object stash = sStashCtrl;
+            if (stash == null) {
+                Object controllers = fieldOf(ctx, "mControllers");
+                stash = controllers == null ? null
+                        : fieldOf(controllers, "taskbarStashController");
+            }
             Object b = stash == null ? null : fieldOf(stash, "mIsStashed");
-            stashed = Boolean.TRUE.equals(b);
+            return Boolean.TRUE.equals(b);
         } catch (Throwable ignored) {
+            return false;
         }
-        sStashedNow = stashed;
-
-        float rom = -1f;
-        try {
-            Object mpf = fieldOf(drag, "mTaskbarBackgroundAlpha");
-            if (mpf != null) {
-                Object prop = XposedHelpers.callMethod(mpf, "get", 0);
-                Object v = prop == null ? null : fieldOf(prop, "mValue");
-                if (v instanceof Float) rom = (Float) v;
-            }
-        } catch (Throwable ignored) {
-        }
-
-        float a;
-        if (stashed) {
-            a = 0f;
-        } else if (isLauncherResumed(ctx)) {
-            // 桌面上 ROM 只留悬浮 Dock（OplusHotseat），任务栏图标本来就被淡掉了。
-            // 底色再画一条就是白条盖住 Dock，所以桌面上直接不画。
-            a = 0f;
-        } else if (rom >= 0f) {
-            a = Math.max(0f, Math.min(1f, rom));
-            if (a <= 0.01f) a = 1f;   // ROM 没驱动这个值时的兜底
-        } else {
-            a = 1f;
-        }
-
-        if (sBgLogs < 4) {
-            sBgLogs++;
-            StringBuilder sb = new StringBuilder();
-            sb.append("force: 底色 h=").append(drag.getHeight())
-                    .append(" romAlpha=").append(rom).append(" stashed=").append(stashed)
-                    .append(" -> ").append(a).append(" | 子视图:");
-            if (drag instanceof android.view.ViewGroup) {
-                android.view.ViewGroup g = (android.view.ViewGroup) drag;
-                for (int i = 0; i < g.getChildCount(); i++) {
-                    android.view.View c = g.getChildAt(i);
-                    sb.append("\n  ").append(i).append(' ')
-                            .append(c.getClass().getSimpleName())
-                            .append(' ').append(c.getTop()).append("..").append(c.getBottom())
-                            .append(" a=").append(c.getAlpha())
-                            .append(" vis=").append(c.getVisibility())
-                            .append(" kids=").append(c instanceof android.view.ViewGroup
-                            ? ((android.view.ViewGroup) c).getChildCount() : -1);
-                    if (c instanceof android.view.ViewGroup) {
-                        android.view.ViewGroup cg = (android.view.ViewGroup) c;
-                        for (int j = 0; j < cg.getChildCount(); j++) {
-                            android.view.View d = cg.getChildAt(j);
-                            sb.append("\n      - ").append(j).append(' ')
-                                    .append(d.getClass().getSimpleName())
-                                    .append(' ').append(d.getTop()).append("..").append(d.getBottom())
-                                    .append(" a=").append(d.getAlpha())
-                                    .append(" vis=").append(d.getVisibility())
-                                    .append(" kids=").append(d instanceof android.view.ViewGroup
-                                    ? ((android.view.ViewGroup) d).getChildCount() : -1);
-                        }
-                    }
-                }
-            }
-            XposedBridge.log(TAG + sb);
-        }
-        return a;
     }
 
     private static float dp(android.content.Context c, float v) {
         return v * c.getResources().getDisplayMetrics().density;
     }
 
-    /** 底色：取主题 background（深浅色自动跟随），压到 ~92% 不透明。 */
-    private static int taskbarBarColor(Object ctx) {
-        int color = 0xFFF2F2F2;
-        try {
-            android.content.Context c = (android.content.Context) ctx;
-            android.util.TypedValue tv = new android.util.TypedValue();
-            if (c.getTheme().resolveAttribute(android.R.attr.colorBackground, tv, true)) {
-                color = tv.resourceId != 0 ? c.getColor(tv.resourceId) : tv.data;
-            }
-        } catch (Throwable ignored) {
-        }
-        return (color & 0x00FFFFFF) | 0xEB000000;
-    }
-
     /**
-     * 任务栏自绘底色：只在窗口底部那条带里画一个「上圆角、下贴边」的矩形。
+     * 任务栏窗口的绘制钩子 —— 2.95 起不再画任何底色。
      *
-     * 为什么不直接用 ROM 的 TaskbarBackgroundRenderer：那条路在手机上高度恒 0（见 fixTaskbarWindow ②）；
-     * 也不画整块矩形（会盖住窗口上半部分的透明区）。
+     * 之前这里在任务栏带上铺一层 92% 不透明的主题背景色，在应用里就是一条
+     * 盖住内容的浅色遮罩（就是用户反馈的「白色遮罩」）。现在任务栏完全透明，
+     * 只留 ROM 自己的图标。
+     *
+     * 这个 Drawable 仍然挂在 TaskbarDragLayer 上，因为它是唯一「每帧都会跑到」
+     * 的地方：手机强建的任务栏错过了一次 Home → 应用的状态切换，ROM 的
+     * TaskbarLauncherStateController 把 TaskbarView 的 alpha 停在 0，图标整排透明。
+     * 每次绘制时按回 1，就能自愈。
      */
     private static final class TaskbarBg extends android.graphics.drawable.Drawable {
         private final Object ctx;
         private final android.view.View drag;
-        private final android.graphics.Paint paint = new android.graphics.Paint(
-                android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final android.graphics.Path path = new android.graphics.Path();
-        private final float radius;
 
-        TaskbarBg(Object ctx, android.view.View drag, int color, float radius) {
+        TaskbarBg(Object ctx, android.view.View drag) {
             this.ctx = ctx;
             this.drag = drag;
-            this.radius = radius;
-            paint.setColor(color);
-            paint.setStyle(android.graphics.Paint.Style.FILL);
         }
 
         @Override
         public void draw(android.graphics.Canvas canvas) {
-            android.graphics.Rect b = getBounds();
-            int w = b.width(), h = b.height();
-            if (w <= 0 || h <= 0) return;
-
-            float alpha = bgAlpha(ctx, drag);
-            if (alpha <= 0.01f) return;
-
-            // 手机强建的任务栏错过了一次「Home → 应用」的状态切换，
-            // ROM 的 TaskbarLauncherStateController 把 TaskbarView 的 alpha 停在 0（Home 那份），
-            // 于是窗口在、底色在，图标却整排透明。不在桌面时按回 1，桌面仍然交给 ROM 淡出。
-            if (!sStashedNow) {
-                android.view.View barV = findTaskbarView(ctx, drag);
-                if (barV != null && barV.getAlpha() < 1f) {
-                    barV.setAlpha(1f);
-                    if (sAlphaFixLogs < 3) {
-                        sAlphaFixLogs++;
-                        XposedBridge.log(TAG + "force: 图标容器 alpha 0 -> 1（不在桌面）");
-                    }
+            final boolean stashed = isStashedNow(ctx);
+            if (sDrawLogs < 3) {
+                sDrawLogs++;
+                android.view.View v = findTaskbarView(ctx, drag);
+                XposedBridge.log(TAG + "draw: dragH=" + drag.getHeight()
+                        + " stashed=" + stashed + " home=" + isLauncherResumed(ctx)
+                        + " bar=" + (v == null ? "null" : v.getTop() + ".." + v.getBottom()
+                        + " ty=" + v.getTranslationY() + " a=" + v.getAlpha()
+                        + " kids=" + (v instanceof android.view.ViewGroup
+                        ? ((android.view.ViewGroup) v).getChildCount() : -1)));
+            }
+            if (stashed || isLauncherResumed(ctx)) return;
+            final android.view.View barV = findTaskbarView(ctx, drag);
+            if (barV != null && barV.getAlpha() < 1f) {
+                barV.setAlpha(1f);
+                if (sAlphaFixLogs < 3) {
+                    sAlphaFixLogs++;
+                    XposedBridge.log(TAG + "force: 图标容器 alpha 0 -> 1（不在桌面）");
                 }
             }
-
-            // 底色只铺「图标带」：优先用 TaskbarView 的真实位置，
-            // 拿不到才退回按窗口高度猜（悬浮窗口 800 高、带只有 210，猜会多画一大截）。
-            float top, bottom;
-            android.view.View bar = findTaskbarView(ctx, drag);
-            if (bar != null && bar.getHeight() > 0) {
-                top = bar.getTop() + bar.getTranslationY();
-                bottom = bar.getBottom() + bar.getTranslationY();
-                // TaskbarView 可能被压在窗口下沿之外（收起状态），裁进画布
-                if (bottom <= 0 || top >= h) return;
-                top = Math.max(top, 0);
-                bottom = Math.min(bottom, h);
-            } else {
-                int band = bandHeight(ctx, drag);
-                if (band <= 0) band = h;
-                top = h - Math.min(band, h);
-                bottom = h;
-            }
-            if (bottom - top < 2) return;
-
-            float r = Math.min(radius, (bottom - top) / 2f);
-            path.reset();
-            path.moveTo(0, bottom);
-            path.lineTo(0, top + r);
-            path.quadTo(0, top, r, top);
-            path.lineTo(w - r, top);
-            path.quadTo(w, top, w, top + r);
-            path.lineTo(w, bottom);
-            path.close();
-            int saved = paint.getAlpha();
-            paint.setAlpha(Math.round(saved * alpha));
-            canvas.save();
-            canvas.clipRect(0, top, w, bottom);
-            canvas.drawPath(path, paint);
-            canvas.restore();
-            paint.setAlpha(saved);
         }
 
         @Override
         public void setAlpha(int alpha) {
-            paint.setAlpha(alpha);
         }
 
         @Override
         public void setColorFilter(android.graphics.ColorFilter cf) {
-            paint.setColorFilter(cf);
         }
 
         @Override
         public int getOpacity() {
-            return android.graphics.PixelFormat.TRANSLUCENT;
+            return android.graphics.PixelFormat.TRANSPARENT;
         }
     }
 
-    /** 在整条继承链上按名字找方法（ROM 这些方法都是 private，getMethods 拿不到）。 */    private static java.lang.reflect.Method findDeclared(Object o, String name) {
+    /** 在整条继承链上按名字找方法（ROM 这些方法都是 private，getMethods 拿不到）。 */
+    private static java.lang.reflect.Method findDeclared(Object o, String name) {
         for (Class<?> c = o.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
             for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
                 if (name.equals(m.getName())) return m;
@@ -3002,15 +2987,11 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         // 原版逻辑：Pad + 手势导航（无导航栏）时，若存的值是「常驻」会被强制改写成悬浮，
-        // 并调 setTaskbarTransientState(1) 写回。整段替换掉。
+        // 并调 setTaskbarTransientState(1) 写回。整段替换掉——手机上那条改写会把用户在
+        // 系统任务栏设置页里选的「常驻」直接顶掉。
         //
-        // 但实测（17.5.5 + 手势导航）ROM 的「常驻」布局是死的：isTaskbarTransientState 返回
-        // false 之后，Taskbar 窗口照常创建、也有 surface，却一个像素都不画——手势导航下
-        // 常驻布局要靠导航栏 inset 撑开应用，而这条路径在 ColorOS 上并不存在
-        // （所以 ROM 才会在无导航栏时强写 transient）。
-        //
-        // 所以「常驻」不再走那条死路，改成：**继续用 transient 布局，但让状态机永不收起**，
-        // 见 hookPersistent。两者叠加，视觉上就是一条一直贴在底部的任务栏。
+        // 替换后只做一件事：把系统那一页写的值原样交回给 ROM，
+        // 常驻就建常驻布局、悬浮就建悬浮布局，模块不掺和样式。
         XposedBridge.hookAllMethods(cfg, "isTaskbarTransientState", new XC_MethodReplacement() {
             @Override
             protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
@@ -3029,7 +3010,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (mine >= 0) {
                         final boolean floating = mine != Cfg.TRANSIENT_PERSISTENT;
                         logTransientCall(mine, floating);
-                        logTransient("模块设置 -> " + (floating ? "悬浮" : "常驻（系统常驻布局）"));
+                        logTransient("系统任务栏设置 -> " + (floating ? "悬浮" : "常驻"));
                         return floating;
                     }
                     Object cache = XposedHelpers.getObjectField(p.thisObject, "mSettingsCache");
@@ -3089,15 +3070,15 @@ public class MainHook implements IXposedHookLoadPackage {
             @Override
             protected void beforeHookedMethod(MethodHookParam p) {
                 sStashHolder = p.thisObject;
+                Object ctrl = fieldOf(p.thisObject, "this$0");
+                if (ctrl != null) sStashCtrl = ctrl;
                 if (p.args == null || p.args.length != 4) return;
-                if (transientMode() != Cfg.TRANSIENT_PERSISTENT) return;
-                logStashFlags(p.args[1]);
-                // 早先这里无条件把 flags 置 0（「永远不收起」）。实测那样连输入法弹出、
-                // 沉浸全屏都收不起来——任务栏会压在键盘最后一行上。现在改成先把真实
-                // flags 打出来，按位判断后再决定放行哪些收起条件。
+                logStashFlags(p.args[2]);
             }
         });
         if (n == 0) throw new IllegalStateException("StatePropertyHolder 上没有 setState");
+
+        hookTransientStash(holder);
 
         // 诊断：常驻布局下任务栏窗口到底被算成多大。
         try {
@@ -3148,11 +3129,11 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 关键：布局到底按哪套建，最终由 DisplayController.isTransientTaskbar 决定。
         //
-        // 之前只改了 TaskbarSettingsConfig.isTaskbarTransientState（返回 false），
-        // 但 17.5.5 的 DisplayController 根本不问那个方法——它自己按
-        // 「手势导航 + 是否固定」算，17.5.5 上算出来永远是 true，
+        // 17.5.5 的 DisplayController 不读「任务栏显示方式」那个设置值，它自己按
+        // 「手势导航 + 是否固定」算，手机上算出来永远是 true，
         // 所以日志里始终是 currentTaskbarLayout=0x7f0d02dc（transient_taskbar_override），
-        // 设置里的「常驻」自然一点效果都没有。这里直接把结果接管掉。
+        // 系统设置里选「常驻」也一点效果都没有。这里只把 ROM 自己的算法结果换成
+        // 系统任务栏设置页里写的值，别的一概不动。
         try {
             final Class<?> dc = findOptional(cl, "显示控制器",
                     "com.android.launcher3.util.DisplayController");
@@ -3173,7 +3154,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         if (!Boolean.valueOf(floating).equals(orig)) {
                             p.setResult(floating);
                             logOnce("dc_force_" + floating, "DisplayController.isTransientTaskbar -> "
-                                    + floating + "（模块设置强制）");
+                                    + floating + "（跟随系统任务栏设置）");
                         }
                     }
                 });
@@ -3183,6 +3164,106 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         XposedBridge.log(TAG + "hooked 常驻任务栏, setState=" + n);
+    }
+
+    /**
+     * 悬浮 + 手机：让 ROM 自带的悬浮任务栏在应用里出现。
+     *
+     * ROM 判断「要不要把整条任务栏推到窗口下沿之外」，靠的是
+     * `TaskbarStashController$StatePropertyHolder` 里那个 `LongPredicate`（`test(flags)`，
+     * true = 收起）。Pad 上收起来之后可以「底部上滑」再拉回来，手机没有这条手势通道，
+     * 于是选了悬浮之后任务栏永远藏在屏幕外 —— 这就是「没有悬浮样式」。
+     *
+     * 这里只改「什么时候收起」，不碰任何外观：
+     * - 桌面上仍然收起（桌面底部是 OplusHotseat 悬浮 Dock，别叠两层图标）；
+     * - 应用里展开，显示 ROM 原版的悬浮胶囊（尺寸、底色、圆角全部由 ROM 自己画）；
+     * - 输入法弹出时按 ROM 原判据让位（flags 位 0x20 = mIsImeShowing），别压在键盘上。
+     *
+     * 常驻布局不走这里：常驻本来就在应用里一直展开，只由 ROM 自己的 pinned 逻辑管。
+     */
+    private void hookTransientStash(Class<?> holder) {
+        Class<?> cond = null;
+        for (java.lang.reflect.Field f : allFields(holder)) {
+            if (java.util.function.LongPredicate.class.isAssignableFrom(f.getType())) {
+                cond = f.getType();
+                break;
+            }
+        }
+        if (cond == null) {
+            XposedBridge.log(TAG + "hookTransientStash: 没找到收起判据类，悬浮将沿用 ROM 行为");
+            return;
+        }
+        final int n = hookFirstMethod(cond, new String[]{"test"}, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (!forcePhone() || !isPhoneDevice()) return;
+                if (transientMode() != Cfg.TRANSIENT_FLOATING) return;
+                if (p.args == null || p.args.length != 1 || !(p.args[0] instanceof Long)) return;
+                final long flags = (Long) p.args[0];
+                // 输入法：ROM 自己算的收起结果原样保留
+                if ((flags & 0x20L) != 0) return;
+                final boolean rom = Boolean.TRUE.equals(p.getResult());
+                final boolean want = sOnHome;
+                if (want == rom) return;
+                p.setResult(want);
+                if (sStashLogs < 6) {
+                    sStashLogs++;
+                    XposedBridge.log(TAG + "force: 悬浮收起判据 flags=" + flags
+                            + " rom=" + rom + " -> " + want + "（home=" + sOnHome + "）");
+                }
+            }
+        });
+        XposedBridge.log(TAG + "hooked 悬浮常显判据 " + cond.getName() + " test=" + n);
+    }
+
+    /**
+     * 任务栏销毁兜底：切「悬浮 / 常驻」时不再把桌面打死。
+     *
+     * ROM 的链路是：设置项变化 → {@code OplusTaskbarManager.i} → {@code recreateTaskbar}
+     * → {@code destroyExistingTaskbar} → {@code TaskbarActivityContext.onDestroy}
+     * → {@code TaskbarControllers.onDestroy} → {@code OplusTaskbarAllAppsController.onDestroy}。
+     * 最后这一步在手机上会踩到 `mControllers == null`：
+     * 我们抢在 Activity 之前把任务栏建出来，控制器组只装了一半就没人补了。
+     * 于是直接 NPE，整个桌面进程被杀 —— 表现就是「一选悬浮，系统桌面崩溃」。
+     *
+     * 这里只把这一步的异常吞掉：控制器组不完整时跳过它的清理，销毁链其余部分照常跑，
+     * recreateTaskbar 之后就能按新的布局重新建栏。
+     */
+    private void hookTaskbarDestroyGuard(ClassLoader cl) {
+        final Class<?> allApps = findOptional(cl, "任务栏全部应用控制器",
+                "com.android.launcher3.taskbar.allapps.OplusTaskbarAllAppsController");
+        if (allApps == null) return;
+        final int n = XposedBridge.hookAllMethods(allApps, "onDestroy", new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) {
+                // 控制器组字段存在但为 null 时，原方法第一句就会 NPE，
+                // 干脆连调用都省掉。字段名被混淆过，按类型找。
+                boolean hasField = false;
+                Object controllers = null;
+                try {
+                    for (java.lang.reflect.Field f : allFields(p.thisObject.getClass())) {
+                        if (!f.getType().getName().endsWith("TaskbarControllers")) continue;
+                        hasField = true;
+                        f.setAccessible(true);
+                        controllers = f.get(p.thisObject);
+                        break;
+                    }
+                } catch (Throwable ignored) { }
+                if (hasField && controllers == null) {
+                    logOnce("destroy_guard_null",
+                            "force: 任务栏销毁时控制器组为空，跳过 AllApps 清理（防止桌面崩溃）");
+                    return null;
+                }
+                try {
+                    return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "force: 任务栏销毁异常已吞掉: "
+                            + android.util.Log.getStackTraceString(unwrap(t)));
+                    return null;
+                }
+            }
+        }).size();
+        XposedBridge.log(TAG + "hooked AllApps.onDestroy guard=" + n);
     }
 
     /** 让 Pad 的任务栏设置页显示「任务栏显示方式」菜单。 */

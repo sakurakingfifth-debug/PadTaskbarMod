@@ -279,7 +279,6 @@ private fun PageSize(ui: UiState, scroll: ScrollState, topPad: Dp) {
                 checked = ui.forcePhone,
                 onChange = {
                     ui.forcePhone = it
-                    if (it) ui.persistent = true   // 手机上只能常驻，见「常驻任务栏」那条
                 }
             )
             Spacer(Modifier.height(16.dp))
@@ -336,16 +335,8 @@ private fun PageMore(ui: UiState, scroll: ScrollState, topPad: Dp) {
 
         ThemeCard(ui)
 
-        // 「手机强制开启任务栏」「桌面 Dock 栏模糊背景」已挪到尺寸页的外观卡（2.67）
-        SwitchCard(
-            title = stringResource(R.string.persistent_title),
-            summary = stringResource(R.string.persistent_summary),
-            // 手机上（强制开启任务栏）没有 ROM 的「上滑呼出」手势通道，悬浮布局会把
-            // 整条任务栏藏在屏幕外，所以强制走常驻。这里让开关跟着一起锁死，别让人设了没效果。
-            checked = ui.persistent || ui.forcePhone,
-            onChange = { if (!ui.forcePhone) ui.persistent = it },
-            icon = R.drawable.ic_apps
-        )
+        // 「常驻任务栏」开关已删掉（2.95）：任务栏显示方式完全交给系统桌面自己的
+        // 任务栏设置页，从上面的「任务栏设置」卡片进去就能切常驻 / 悬浮。
         SwitchCard(
             title = stringResource(R.string.handle_title),
             summary = stringResource(R.string.handle_summary),
