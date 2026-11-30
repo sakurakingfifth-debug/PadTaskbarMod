@@ -312,9 +312,8 @@ private fun PageSize(ui: UiState, scroll: ScrollState, topPad: Dp) {
         // 里面正好有「任务栏显示方式（悬浮 / 常驻）」这些开关，用户就是在这儿找它的。
         if (ui.forcePhone) {
             NavCard(
-                icon = R.drawable.ic_apps,
-                title = stringResource(R.string.tb_settings_title),
-                summary = stringResource(R.string.tb_settings_summary)
+                icon = R.drawable.ic_taskbar_rows,
+                title = stringResource(R.string.tb_settings_title)
             ) { ui.onOpenTaskbarSettings?.invoke() }
         }
     }
@@ -633,7 +632,7 @@ private fun SwitchCard(
 private fun NavCard(
     icon: Int,
     title: String,
-    summary: String,
+    summary: String? = null,
     onClick: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -652,14 +651,16 @@ private fun NavCard(
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    summary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (summary != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Spacer(Modifier.width(12.dp))
             NavChevron(scheme.onSurfaceVariant.copy(alpha = 0.5f))

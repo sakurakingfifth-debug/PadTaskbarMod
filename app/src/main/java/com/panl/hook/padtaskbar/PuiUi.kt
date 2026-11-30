@@ -365,9 +365,8 @@ private fun PuiPageSize(ui: UiState, scroll: androidx.compose.foundation.ScrollS
         if (ui.forcePhone) {
             PuiGroup(title = null) {
                 PuiNavRow(
-                    iconRes = R.drawable.ic_apps,
+                    iconRes = R.drawable.ic_taskbar_rows,
                     title = stringResource(R.string.tb_settings_title),
-                    subtitle = stringResource(R.string.tb_settings_summary),
                     showDivider = false
                 ) { ui.onOpenTaskbarSettings?.invoke() }
             }
@@ -589,12 +588,12 @@ private fun PuiDivider(startIndent: Dp = 54.dp) {
     )
 }
 
-/** 可点的一行（不是开关）：左边图标、中间标题 + 副标题、右边箭头。 */
+/** 可点的一行（不是开关）：左边图标、中间标题（副标题可选）、右边箭头。 */
 @Composable
 private fun PuiNavRow(
     iconRes: Int,
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     showDivider: Boolean,
     onClick: () -> Unit
 ) {
@@ -607,7 +606,7 @@ private fun PuiNavRow(
                     haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                     onClick()
                 }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = if (subtitle == null) 16.dp else 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             PuiNavIcon(iconRes)
@@ -618,14 +617,16 @@ private fun PuiNavRow(
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (subtitle != null) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Spacer(Modifier.width(8.dp))
             PuiChevron(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
