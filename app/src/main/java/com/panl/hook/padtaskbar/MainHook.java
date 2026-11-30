@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.98 (199)";
+    private static final String VERSION = "v2.99 (200)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -1591,7 +1591,27 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static boolean forcePhone() {
-        return ensureLoaded() && sEnabled && sForcePhone;
+        return ensureLoaded() && sEnabled && sForcePhone && romTaskbarOn();
+    }
+
+    /**
+     * 系统任务栏设置页里的第一项「应用内显示任务栏」。
+     *
+     * 这一项就是 `Settings.System.enable_launcher_taskbar`（默认 1）。用户把它关掉
+     * 等于「我不要任务栏」，模块必须一起停手 —— 否则我们那几条「强制创建」的 hook
+     * 会把 ROM 刚拆掉的任务栏又建回来，表现就是：开关关了，底部上滑照样能叫出一条。
+     *
+     * 每次现读而不是跟着配置缓存：这个开关随时可能被改，开关一翻就得立刻生效。
+     */
+    private static boolean romTaskbarOn() {
+        try {
+            final android.content.Context c = sApp;
+            if (c == null) return true;
+            return android.provider.Settings.System.getInt(
+                    c.getContentResolver(), Cfg.K_LAUNCHER_TASKBAR, 1) == 1;
+        } catch (Throwable t) {
+            return true;   // 读不到就按 ROM 默认值（开）处理，别把功能误关
+        }
     }
 
     /**
@@ -2035,6 +2055,8 @@ public class MainHook implements IXposedHookLoadPackage {
      */
     private static void forceRecreate(final Object mgr, final String reason) {
         if (mgr == null) return;
+        // 系统任务栏设置里「应用内显示任务栏」关掉时一律不建（见 romTaskbarOn）。
+        if (!forcePhone()) return;
         ensureTaskbarFeatureOn();
         setBool(mgr, "mUserUnlocked", true);
         if (fieldOf(mgr, "mTaskbarActivityContext") != null) {
@@ -3295,6 +3317,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
                     if (p.thisObject != drag) return;
+                    // 系统任务栏设置里关掉「应用内显示任务栏」后，热区一步都不许再拦触摸。
+                    if (!forcePhone()) return;
                     if (transientMode() != Cfg.TRANSIENT_FLOATING) return;
                     if (sOnHome) return;
                     if (sForceExpand) {
