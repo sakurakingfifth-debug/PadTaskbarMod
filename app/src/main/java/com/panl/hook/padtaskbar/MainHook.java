@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.95 (196)";
+    private static final String VERSION = "v2.96 (197)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -2108,6 +2108,7 @@ public class MainHook implements IXposedHookLoadPackage {
      */
     private static void fixTaskbarWindow(final Object ctx) {
         if (ctx == null) return;
+        sForceExpand = false;          // 新窗口一律按官方「默认隐藏」起步
         clearSlippery(ctx);
         scheduleIconEnsure(ctx);
         try {
@@ -2116,6 +2117,7 @@ public class MainHook implements IXposedHookLoadPackage {
             if (drag == null) return;
             sDragLayer = drag;
             scheduleFitWindow(ctx, drag);
+            installStashGesture(ctx, drag);
             if (drag.getBackground() instanceof TaskbarBg) return;
 
             drag.setBackground(new TaskbarBg(ctx, drag));
@@ -2337,6 +2339,21 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 悬浮收起判据改写日志上限。 */
     private static int sStashLogs;
 
+    /**
+     * 悬浮任务栏此刻是否被「上滑呼出」临时展开。
+     *
+     * 手机上悬浮栏必须默认收起（ROM 本来就收起），只有用户在底部热区上滑/点一下才展开，
+     * 展开后一段时间没碰、或者回桌面，再自动收起 —— 整个生命周期由这一个标记控制，
+     * 样式和动画仍然全走 ROM 自己的状态机。
+     */
+    private static volatile boolean sForceExpand;
+    /** 呼出后最后一次碰到任务栏的时间。 */
+    private static volatile long sExpandTouchedAt;
+    /** 呼出后多久没碰自动收起。 */
+    private static final long EXPAND_IDLE_MS = 6000L;
+    /** 底部热区里按下时的 Y / 时间。 */
+    private static float sDownY;
+
     /** ROM 的 TaskbarStashController 实例，来自 StatePropertyHolder.setState 的 this$0。 */
     private static volatile Object sStashCtrl;
 
@@ -2354,6 +2371,11 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void setOnHome(boolean on) {
         if (sOnHome == on) return;
         sOnHome = on;
+        // 回桌面就把「呼出」状态清掉：桌面上用 ROM 自己的悬浮 Dock，别再多一条。
+        if (on && sForceExpand) {
+            sForceExpand = false;
+            logOnce("expand_reset_home", "force: 回桌面，收起呼出的悬浮任务栏");
+        }
         android.view.View v = sDragLayer;
         if (v != null) {
             try {
@@ -2436,6 +2458,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
         @Override
         public void draw(android.graphics.Canvas canvas) {
+            // 兜底：目标状态已经变成「收起」时（比如回桌面），把呼出标记也清掉。
+            if (sForceExpand && sOnHome) collapseTaskbar("回桌面");
             final boolean stashed = isStashedNow(ctx);
             if (sDrawLogs < 3) {
                 sDrawLogs++;
@@ -3076,6 +3100,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (n == 0) throw new IllegalStateException("StatePropertyHolder 上没有 setState");
 
         hookTransientStash(holder);
+        hookInsetsStrip(cl);
 
         // 诊断：常驻布局下任务栏窗口到底被算成多大。
         try {
@@ -3164,6 +3189,154 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
+     * 悬浮任务栏在手机上的「上滑呼出」。
+     *
+     * ROM 的悬浮栏一收起就把窗口触摸区清空（`TaskbarInsetsController.updateInsetsTouchability`
+     * 会把 touchableRegion 置空），手机又没有 Pad 上那条「底部上滑」手势链 ——
+     * 结果就是：不收起来永远挂在屏幕上（用户看到的「一直常驻」），收起来又再也没法拉回来。
+     *
+     * 这里只补两件事，样式一律不动：
+     * 1. 收起时给窗口留一条底部热区（否则触摸根本进不到任务栏窗口）；
+     * 2. 热区里上滑或点一下 → 把 {@link #sForceExpand} 立起来，让状态机按「展开」算一次。
+     * 展开后闲置 {@link #EXPAND_IDLE_MS} 或回桌面就自动收起，保持官方「默认隐藏」。
+     */
+    private void hookInsetsStrip(ClassLoader cl) {
+        final Class<?> cls = findOptional(cl, "任务栏触摸区",
+                "com.android.launcher3.taskbar.TaskbarInsetsController");
+        if (cls == null) return;
+        final int n = hookFirstMethod(cls, new String[]{"updateInsetsTouchability"}, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                try {
+                    if (!forcePhone() || !isPhoneDevice()) return;
+                    if (transientMode() != Cfg.TRANSIENT_FLOATING) return;
+                    if (sOnHome || sForceExpand) return;
+                    // 键盘弹着的时候绝对不能让这条热区压在键盘上，不然打字会被抢走。
+                    if (sStashCtrl != null && boolField(sStashCtrl, "mIsImeShowing")) return;
+                    if (p.args == null || p.args.length != 1 || p.args[0] == null) return;
+                    final android.view.View drag = sDragLayer;
+                    if (drag == null || drag.getHeight() <= 0 || drag.getWidth() <= 0) return;
+                    final Object region = XposedHelpers.getObjectField(p.args[0], "touchableRegion");
+                    if (!(region instanceof android.graphics.Region)) return;
+                    final int h = drag.getHeight();
+                    final int w = drag.getWidth();
+                    final float d = drag.getResources().getDisplayMetrics().density;
+                    // 热区必须避开系统手势区：底部约 34dp 是「上滑回桌面」的地盘，
+                    // 从那儿起手的滑动会被系统直接吃掉（实测 2700 起手失败、2650 起手成功）。
+                    // 所以热区悬在手势区【上方】，且只占中间 60% 宽，尽量少挡应用底部。
+                    final int stripH = Math.round(32 * d);
+                    final int bottomGap = Math.round(34 * d);
+                    final int bottom = Math.max(0, h - bottomGap);
+                    final int top = Math.max(0, bottom - stripH);
+                    final int half = Math.round(w * 0.3f);
+                    ((android.graphics.Region) region).set(
+                            w / 2 - half, top, w / 2 + half, bottom);
+                    XposedHelpers.callMethod(p.args[0], "setTouchableInsets", 3);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        XposedBridge.log(TAG + "hooked 悬浮触摸热区 updateInsetsTouchability=" + n);
+    }
+
+    /** 把悬浮任务栏叫出来：只是让 ROM 状态机重算一次，动画/尺寸/底色全 ROM 自己的。 */
+    private static void expandTaskbar(String why) {
+        if (sForceExpand) return;
+        sForceExpand = true;
+        sExpandTouchedAt = android.os.SystemClock.uptimeMillis();
+        logOnce("expand_" + why, "force: 悬浮任务栏呼出（" + why + "）");
+        reapplyStash();
+        final android.view.View v = sDragLayer;
+        if (v != null) {
+            try {
+                v.postInvalidateOnAnimation();
+                v.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!sForceExpand) return;
+                        final long idle = android.os.SystemClock.uptimeMillis() - sExpandTouchedAt;
+                        if (idle < EXPAND_IDLE_MS) {
+                            v.postDelayed(this, EXPAND_IDLE_MS - idle + 100L);
+                            return;
+                        }
+                        collapseTaskbar("闲置");
+                    }
+                }, EXPAND_IDLE_MS + 100L);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 收起呼出的悬浮任务栏，回到官方「默认隐藏」。 */
+    private static void collapseTaskbar(String why) {
+        if (!sForceExpand) return;
+        sForceExpand = false;
+        logOnce("collapse_" + why, "force: 悬浮任务栏收起（" + why + "）");
+        reapplyStash();
+        final android.view.View v = sDragLayer;
+        if (v != null) {
+            try {
+                v.postInvalidateOnAnimation();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 底部热区里的手势：上滑（或点一下）呼出悬浮任务栏。
+     *
+     * 收起状态下窗口触摸区只剩底部那一条，落在里面的触摸只可能来自这个热区，
+     * 所以这里直接吃掉，不给下面的应用。展开后立刻放手，图标点击全走 ROM。
+     */
+    private static void installStashGesture(final Object ctx, final android.view.View drag) {
+        if (!forcePhone() || !isPhoneDevice()) return;
+        try {
+            XposedBridge.hookAllMethods(drag.getClass(), "dispatchTouchEvent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (p.thisObject != drag) return;
+                    if (transientMode() != Cfg.TRANSIENT_FLOATING) return;
+                    if (sOnHome) return;
+                    if (sForceExpand) {
+                        // 展开期间的任何触摸都算「还在用」，把自动收起往后推。
+                        sExpandTouchedAt = android.os.SystemClock.uptimeMillis();
+                        return;
+                    }
+                    if (!isStashedNow(ctx)) return;
+                    if (p.args == null || p.args.length == 0
+                            || !(p.args[0] instanceof android.view.MotionEvent)) return;
+                    final android.view.MotionEvent ev = (android.view.MotionEvent) p.args[0];
+                    switch (ev.getActionMasked()) {
+                        case android.view.MotionEvent.ACTION_DOWN:
+                            sDownY = ev.getY();
+                            p.setResult(true);
+                            break;
+                        case android.view.MotionEvent.ACTION_MOVE:
+                            if (sDownY - ev.getY() > 12 * drag.getResources()
+                                    .getDisplayMetrics().density) {
+                                expandTaskbar("上滑");
+                            }
+                            p.setResult(true);
+                            break;
+                        case android.view.MotionEvent.ACTION_UP:
+                            expandTaskbar("点按");
+                            p.setResult(true);
+                            break;
+                        case android.view.MotionEvent.ACTION_CANCEL:
+                            p.setResult(true);
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            });
+            XposedBridge.log(TAG + "force: 已装悬浮呼出手势");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "force: 装悬浮呼出手势失败: " + t);
+        }
+    }
+
+    /**
      * 悬浮 + 手机：让 ROM 自带的悬浮任务栏在应用里出现。
      *
      * ROM 判断「要不要把整条任务栏推到窗口下沿之外」，靠的是
@@ -3197,16 +3370,18 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (transientMode() != Cfg.TRANSIENT_FLOATING) return;
                 if (p.args == null || p.args.length != 1 || !(p.args[0] instanceof Long)) return;
                 final long flags = (Long) p.args[0];
-                // 输入法：ROM 自己算的收起结果原样保留
-                if ((flags & 0x20L) != 0) return;
+                // 用户从底部热区把悬浮栏叫出来了：这一轮判据直接判「不收起」。
+                // 输入法（0x20）和桌面仍然让 ROM 自己算。
+                if (sForceExpand && !sOnHome && (flags & 0x20L) == 0) {
+                    p.setResult(false);
+                    return;
+                }
                 final boolean rom = Boolean.TRUE.equals(p.getResult());
-                final boolean want = sOnHome;
-                if (want == rom) return;
-                p.setResult(want);
-                if (sStashLogs < 6) {
+                // 2.96：先完全放行 ROM 的判据，把真实 flags / 结果观察清楚。
+                if (sStashLogs < 12) {
                     sStashLogs++;
-                    XposedBridge.log(TAG + "force: 悬浮收起判据 flags=" + flags
-                            + " rom=" + rom + " -> " + want + "（home=" + sOnHome + "）");
+                    XposedBridge.log(TAG + "diag 收起判据 flags=0x" + Long.toHexString(flags)
+                            + " rom=" + rom + "（home=" + sOnHome + "）");
                 }
             }
         });
