@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v2.99 (200)";
+    private static final String VERSION = "v3.00 (201)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -3305,10 +3305,13 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * 底部热区里的手势：上滑（或点一下）呼出悬浮任务栏。
+     * 底部热区里的手势：**上滑**呼出悬浮任务栏（点一下不呼出）。
      *
      * 收起状态下窗口触摸区只剩底部那一条，落在里面的触摸只可能来自这个热区，
      * 所以这里直接吃掉，不给下面的应用。展开后立刻放手，图标点击全走 ROM。
+     *
+     * 注意：系统原版只有「底部上滑」这一条路径，点按是不呼出的（2.99 之前这里
+     * 在 ACTION_UP 里无条件展开，用户点一下底部就弹出来，和系统行为不一致）。
      */
     private static void installStashGesture(final Object ctx, final android.view.View drag) {
         if (!forcePhone() || !isPhoneDevice()) return;
@@ -3343,7 +3346,11 @@ public class MainHook implements IXposedHookLoadPackage {
                             p.setResult(true);
                             break;
                         case android.view.MotionEvent.ACTION_UP:
-                            expandTaskbar("点按");
+                            // 只认上滑：MOVE 很少的快速一划也要判一次，点按则什么都不做。
+                            if (sDownY - ev.getY() > 12 * drag.getResources()
+                                    .getDisplayMetrics().density) {
+                                expandTaskbar("上滑");
+                            }
                             p.setResult(true);
                             break;
                         case android.view.MotionEvent.ACTION_CANCEL:
