@@ -21,8 +21,8 @@
     <string name="btn_reset">Restore defaults</string>
     <string name="btn_stop">Force stop launcher</string>
     <string name="btn_grant">Grant “Modify system settings”</string>
-    <string name="enable_title">Enable custom sizes</string>
-    <string name="enable_summary">When off, the launcher\'s original sizes are used</string>
+    <string name="enable_title">Custom taskbar size</string>
+    <string name="enable_summary">Only affects height, icon size and touch area. Turned off, the launcher defaults are used</string>
     <string name="force_title">Force-enable taskbar on phones</string>
     <string name="force_summary">Experimental: lets phones create and show the taskbar, and turns on the launcher\'s taskbar master switch when saving. Phone screens are narrow, so the layout may not be perfect.</string>
     <string name="persistent_title">Persistent taskbar</string>

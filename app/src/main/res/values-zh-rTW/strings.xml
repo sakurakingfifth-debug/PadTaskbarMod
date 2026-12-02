@@ -21,8 +21,8 @@
     <string name="btn_reset">恢復原版</string>
     <string name="btn_stop">強制停止系統桌面</string>
     <string name="btn_grant">授權修改系統設定</string>
-    <string name="enable_title">啟用自訂尺寸</string>
-    <string name="enable_summary">關閉時沿用系統桌面原版尺寸</string>
+    <string name="enable_title">自訂任務欄尺寸</string>
+    <string name="enable_summary">只影響任務欄高度、圖示大小和觸控區；關閉時用桌面預設值</string>
     <string name="force_title">手機強制開啟工作列</string>
     <string name="force_summary">實驗性：讓手機也建立並顯示工作列，儲存時會同時開啟系統桌面的工作列總開關。手機螢幕較窄，顯示可能不完美。</string>
     <string name="persistent_title">常駐工作列</string>

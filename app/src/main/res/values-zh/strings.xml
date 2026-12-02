@@ -21,8 +21,8 @@
     <string name="btn_reset">恢复原版</string>
     <string name="btn_stop">强制停止系统桌面</string>
     <string name="btn_grant">授权修改系统设置</string>
-    <string name="enable_title">启用自定义尺寸</string>
-    <string name="enable_summary">关闭时沿用系统桌面原版尺寸</string>
+    <string name="enable_title">自定义任务栏尺寸</string>
+    <string name="enable_summary">只影响任务栏高度、图标大小和触控区；关闭时用桌面默认值</string>
     <string name="force_title">手机强制开启任务栏</string>
     <string name="force_summary">实验性：让手机也创建并显示任务栏，保存时会同时打开系统桌面的任务栏总开关。手机屏幕较窄，显示可能不完美。</string>
     <string name="persistent_title">常驻任务栏</string>

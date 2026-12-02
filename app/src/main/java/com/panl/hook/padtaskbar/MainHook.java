@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v3.00 (201)";
+    private static final String VERSION = "v3.01 (202)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -163,17 +163,19 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
         }
-        return sDockGlowOn && ensureLoaded() && sEnabled;
+        // 3.01：光效只认自己的开关。以前还要求「启用自定义尺寸」那个总闸，
+        // 用户只想要底栏效果时会被那个开关一起掐死。
+        return sDockGlowOn && ensureLoaded();
     }
 
     private static boolean blurOn() {
-        // 总开关必须管住底栏这一整套：模块关掉后不能再建背景、改圆角
-        return ensureLoaded() && sEnabled && sBlur;
+        // 底栏模糊只认自己的开关（sBlur 已经在 load 时跟「手机强制开启任务栏」做过与）。
+        return ensureLoaded() && sBlur;
     }
 
-    /** 底栏这套（模糊 / 圆角）要不要介入：总开关 + 两个子项里任意一个开着。 */
+    /** 底栏这套（模糊 / 圆角）要不要介入：两个子项里任意一个开着就接管。 */
     private static boolean dockOn() {
-        return ensureLoaded() && sEnabled && (sBlur || sRadiusDockOn);
+        return ensureLoaded() && (sBlur || sRadiusDockOn);
     }
 
     // ==================== 悬浮 / 常驻 ====================
@@ -188,11 +190,10 @@ public class MainHook implements IXposedHookLoadPackage {
      * 500ms 节流；值一变就顺手推给任务栏状态机。
      */
     private static int transientMode() {
-        // 总开关关掉就等于模块不存在：这里返回 UNSET，下面所有
-        // isTaskbarTransientState / DisplayController.isTransientTaskbar /
-        // StatePropertyHolder.setState 的接管会一并放行给 ROM。
+        // 3.01：「启用自定义尺寸」只管尺寸，不再当总开关用。
+        // 这里改看「手机强制开启任务栏」——模块不建任务栏时就不该去动收起状态机。
         if (!ensureLoaded()) return Cfg.TRANSIENT_UNSET;
-        if (!sEnabled) {
+        if (!sForcePhone) {
             if (sTransientMode != Cfg.TRANSIENT_UNSET) {
                 sTransientMode = Cfg.TRANSIENT_UNSET;
                 pushStashState();
@@ -261,8 +262,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void pushStashState() {
         final Object holder = sStashHolder;
         if (holder == null) return;
-        // 总开关关掉后不要再去动状态机——否则「关了模块」还会继续把任务栏往悬浮/常驻推。
-        if (!sEnabled) return;
+        // 没在强制建栏时不要再去动状态机。
+        if (!sForcePhone) return;
         if (sTransientMode == Cfg.TRANSIENT_PERSISTENT) return; // 常驻：不干预状态机，交给 flag 白名单
         try {
             final Object ctl = XposedHelpers.getObjectField(holder, "this$0");
@@ -312,8 +313,8 @@ public class MainHook implements IXposedHookLoadPackage {
             why = "";
         } else if (!sLoaded) {
             why = "（配置未就绪，走 ROM）";
-        } else if (!sEnabled) {
-            why = "（模块总开关关闭，走 ROM）";
+        } else if (!sForcePhone) {
+            why = "（没开「手机强制开启任务栏」，走 ROM）";
         } else {
             why = "（没有设置过显示方式，走 ROM）";
         }
@@ -574,7 +575,7 @@ public class MainHook implements IXposedHookLoadPackage {
             n8 = XposedBridge.hookAllMethods(seat, "updateDockerBgIfNecessary", new XC_MethodReplacement() {
                 @Override
                 protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
-                    if (!ensureLoaded() || !sEnabled) {
+                    if (!ensureLoaded()) {
                         return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
                     }
                     refreshDockRadiusCfg();
@@ -798,7 +799,7 @@ public class MainHook implements IXposedHookLoadPackage {
             final boolean on = android.provider.Settings.System.getInt(cr, Cfg.K_RADIUS_DOCK_ON, 0) == 1;
             final int v = Cfg.clampRadius(android.provider.Settings.System.getInt(
                     cr, Cfg.K_RADIUS_DOCK, Cfg.DEF_RADIUS_DOCK));
-            final boolean nextOn = sEnabled && sForcePhone && on;
+            final boolean nextOn = sForcePhone && on;
             if (nextOn != sRadiusDockOn || v != sRadiusDock) {
                 sRadiusDockOn = nextOn;
                 sRadiusDock = v;
@@ -1315,7 +1316,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 一条日志说明底栏背景现在的状态：有没有 drawable、alpha 多少、有几个图标、模糊控制器是什么。 */
     private static void dumpDockState(Object seat) {
-        if (!sEnabled) return;
+        if (!ensureLoaded()) return;
         try {
             Object d = field(seat, "mDockerBackgroundDrawable");
             int alpha = d instanceof android.graphics.drawable.Drawable
@@ -1557,12 +1558,12 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * 「手机强制开启任务栏」是否生效。
+     * 「手机强制开启任务栏」是否生效 —— forcePhone() 才是那条判断，见 forcePhone()。
      *
-     * 必须同时满足总开关：这是之前的一个真实事故——Pad 用户把模块总开关关掉
-     * （enabled=false）之后，这条链路没检查 sEnabled，于是
-     * isSmallScreenForTaskbar 仍被强制 false、isTaskbarPresent 仍被替换、
-     * TaskbarProfile 仍被强改，模块「关了还在动桌面」。
+     * 3.01 起不再看「启用自定义尺寸」：那个开关只管三个尺寸。
+     * 反过来，只要「手机强制开启任务栏」关着，forcePhone() 就是 false，
+     * isSmallScreenForTaskbar / isTaskbarPresent / TaskbarProfile 全部原样放行，
+     * 不会再出现「模块关了还在动桌面」。
      */
     private static boolean isPhoneDevice() {
         try {
@@ -1591,7 +1592,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static boolean forcePhone() {
-        return ensureLoaded() && sEnabled && sForcePhone && romTaskbarOn();
+        // 3.01：不再要求「启用自定义尺寸」。那个开关只管三个尺寸，用户只想要任务栏
+        // 时会把它关着（日志里就是 enabled=false + forcePhone=true），以前整个模块都跟着停手。
+        return ensureLoaded() && sForcePhone && romTaskbarOn();
     }
 
     /**
@@ -2749,7 +2752,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     cr, Cfg.K_DOCK_GLOW, Cfg.DEF_DOCK_GLOW) == 1;
             final boolean radiusRaw =
                     android.provider.Settings.System.getInt(cr, Cfg.K_RADIUS_DOCK_ON, 0) == 1;
-            sRadiusDockOn = sEnabled && forcePhone && radiusRaw;
+            sRadiusDockOn = forcePhone && radiusRaw;
             sRadiusDock = Cfg.clampRadius(android.provider.Settings.System.getInt(
                     cr, Cfg.K_RADIUS_DOCK, Cfg.DEF_RADIUS_DOCK));
             sLoaded = true;
@@ -3080,7 +3083,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(ff, "enableTaskbarPinning", new XC_MethodReplacement() {
                 @Override
                 protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
-                    if (!ensureLoaded() || !sEnabled) {
+                    if (!ensureLoaded() || !sForcePhone) {
                         return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
                     }
                     return Boolean.TRUE;
