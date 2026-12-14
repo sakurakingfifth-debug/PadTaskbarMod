@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v3.02 (203)";
+    private static final String VERSION = "v3.03 (204)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -369,6 +369,40 @@ public class MainHook implements IXposedHookLoadPackage {
         return c;
     }
 
+    /**
+     * 找「底栏机型判断」那个工具类（原 ScreenUtils）。
+     *
+     * <p>混淆名每个版本都换，而且**旧名字会被别的类复用**：17.6.3 上直接按名字拿到的 zn9
+     * 不是这个类，于是 isFoldScreenExpanded / d 的 hook 全是 0，模糊闸门根本没人放行。
+     * 这里按「有静态 boolean j() / d() / isFoldScreenExpanded()」来确认，拿错名字就继续往后找。
+     */
+    private static Class<?> findDockFeatureClass(ClassLoader cl) {
+        for (String n : new String[]{"com.android.common.util.ScreenUtils",
+                "sp9", "zn9", "bo9", "wn9"}) {
+            Class<?> c;
+            try {
+                c = XposedHelpers.findClass(n, cl);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            boolean ok = false;
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getParameterCount() != 0 || m.getReturnType() != boolean.class) continue;
+                String nm = m.getName();
+                if ("j".equals(nm) || "d".equals(nm) || "isFoldScreenExpanded".equals(nm)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (ok) {
+                XposedBridge.log(TAG + "dock feature class = " + n);
+                return c;
+            }
+        }
+        return null;
+    }
+
     /** 在类上 hook 第一个存在的方法名，返回挂上的个数（方法名同样可能随版本变）。 */
     private static int hookFirstMethod(Class<?> cls, String[] names, XC_MethodHook cb) {
         if (cls == null) return 0;
@@ -482,10 +516,15 @@ public class MainHook implements IXposedHookLoadPackage {
         // 17.5.4 起 ScreenUtils 被混淆成 wn9（类里还留着 "ScreenUtils" 字符串常量），
         // 判断折叠屏展开的方法也从 isFoldScreenExpanded 变成了 j()。
         // 17.5.5 的类名又换过一次：bo9 → zn9（方法还是 j）。这类混淆名每个版本都会变，只能往候选里加。
-        // 17.6.3 又换了一次名：zn9 -> sp9。这个类同时提供 j()（折叠屏展开）和
-        // d()（「底栏该有模糊背景」的机型开关，setDockerBackground 的第二道闸）。
-        final Class<?> screenUtils = findOptional(cl, "dock 折叠屏判断",
-                "com.android.common.util.ScreenUtils", "wn9", "bo9", "zn9", "sp9");
+        // 17.6.3 又换了一次名：zn9 -> sp9（默认包里的 sp9）。
+        // 注意：混淆名会**跨版本复用**，17.6.3 里也存在一个叫 zn9 的类，但它已经不是这个工具类了 ——
+        // 直接 findClass("zn9") 会拿到一个没有 j()/d() 的类，hook 数全是 0（3.02 实测就是这样）。
+        // 所以按「有没有静态 boolean j()/d()/isFoldScreenExpanded()」来验证候选。
+        final Class<?> screenUtils = findDockFeatureClass(cl);
+        if (screenUtils == null) {
+            XposedBridge.log(TAG + "skip dock 折叠屏判断（候选类都没有 j/d："
+                    + "com.android.common.util.ScreenUtils / sp9 / zn9 / bo9 / wn9）");
+        }
         final Class<?> propsCompanion = XposedHelpers.findClass(
                 "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
         final Class<?> propsClass = XposedHelpers.findClass(
@@ -523,6 +562,32 @@ public class MainHook implements IXposedHookLoadPackage {
         };
         int n10 = screenUtils == null ? 0
                 : XposedBridge.hookAllMethods(screenUtils, "d", dockerGate).size();
+
+        // 诊断：到底是谁没建出模糊层（BlurBaseFactory 按 sys.unirender 分派到两套实现）。
+        // 只在底栏流程里打，一次性，不影响正常使用。
+        int n12 = 0;
+        try {
+            XC_MethodHook prepLog = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (!inDockBg()) return;
+                    logOnce("prep_" + p.method.getName(),
+                            "dock: " + p.method.getName() + " -> " + name(p.getResult())
+                                    + (p.getThrowable() == null ? "" : (" throw=" + p.getThrowable())));
+                }
+            };
+            Class<?> bfs = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.uioverrides.states.blurdrawable.BlurBaseFactory", cl);
+            if (bfs != null) n12 += XposedBridge.hookAllMethods(bfs, "prepareBlurBase", prepLog).size();
+            Class<?> rem = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.uioverrides.states.blurdrawable.RenderEffectManager$Companion", cl);
+            if (rem != null) n12 += XposedBridge.hookAllMethods(rem, "prepareBlur", prepLog).size();
+            Class<?> obp = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
+            if (obp != null) n12 += XposedBridge.hookAllMethods(obp, "prepareBlur", prepLog).size();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "dock blur prep diag hook failed: " + t);
+        }
 
         // 注意：`setBlurParams(int,int,int,int)` 的四个参数是
         // (blendMode, blendColor, mixColor, 未使用)，**没有模糊半径**。
@@ -734,7 +799,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 + ", updateBlurParams=" + n5 + ", onDraw=" + n6
                 + ", getHotseatNormalBgDrawable=" + n7
                 + ", updateDockerBgIfNecessary=" + n8
-                + ", dockerGate=" + n10 + ", configChange=" + n11 + ")");
+                + ", dockerGate=" + n10 + ", configChange=" + n11
+                + ", prepDiag=" + n12 + ")");
     }
 
     /**
