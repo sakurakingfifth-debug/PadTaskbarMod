@@ -155,23 +155,13 @@ private fun PuiContent(ui: UiState) {
     val blurH = rememberPuiTopBlurHeight()
 
     Box(Modifier.fillMaxSize()) {
-        // 毛玻璃：pager 的图层自带「NavBar 形状蒙版 + 系统原生 RenderEffect 模糊」，蒙版跟着 NavBar 拉伸。
-        // NavBar 必须是 pager 的兄弟，不能放进去。
-        //
-        // 模糊用系统原生 RenderEffect（Compose BlurEffect → RenderEffect.createBlurEffect），默认半径 24dp。
-        // NavBar 填色 alpha 为 0xB3（约 70%），模糊透出约 30%；想更明显调小 GLASS_FILL_LIGHT/DARK 的 alpha。
-        // 完全不想要这层的话，把 useNavBlur 改成 false 省掉每帧录制。
-        val useNavBlur = true
-        val backdrop = rememberNavBackdrop().takeIf { useNavBlur }
+        // 同步 pui-demo 最新导航栏（纯色方案）：NavBar 不再是半透明毛玻璃，
+        // 因此 pager 上不再叠「NavBar 区域的原生模糊」，只保留顶部渐进模糊。
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
                 .fillMaxSize()
-                // 录快照的节点放最外层：避免在 progressiveTopBlur 那个 RuntimeShaderEffect
-                // 图层内部执行 record（嵌套录制容易出问题）。快照因此会带上顶部模糊，但 NavBar 在底部，
-                // 取到的区域不受影响。
-                .then(if (backdrop != null) Modifier.navBackdropSource(backdrop) else Modifier)
-                .progressiveTopBlur(blurH, backdrop = backdrop)
+                .progressiveTopBlur(blurH)
         ) { page ->
             if (page == 0) PuiPageSize(ui, scrollA, blurH)
             else PuiPageMore(ui, scrollB, blurH)
@@ -201,8 +191,8 @@ private fun PuiContent(ui: UiState) {
             icons = listOf(PuiIcon.Element, PuiIcon.Brush),
             selectedIndex = pagerState.currentPage,
             onSelect = { scope.launch { pagerState.animateScrollToPage(it) } },
-            backdrop = backdrop,
-            // 不要二层背景（选中胶囊）：showLens 默认 false，选中态只靠文字/图标变色
+            // 和 pui-demo 一致：选中项要一块低调的高亮（FlClash 那种托盘感），不是只有变色
+            showLens = true,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(
@@ -226,7 +216,7 @@ private fun PuiPageSize(ui: UiState, scroll: androidx.compose.foundation.ScrollS
         Modifier
             .fillMaxSize()
             .verticalScroll(scroll)
-            .padding(start = 16.dp, end = 16.dp, top = topPad + 12.dp, bottom = 110.dp),
+            .padding(start = 16.dp, end = 16.dp, top = topPad + 12.dp, bottom = 116.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
 
@@ -371,7 +361,7 @@ private fun PuiPageMore(ui: UiState, scroll: androidx.compose.foundation.ScrollS
         Modifier
             .fillMaxSize()
             .verticalScroll(scroll)
-            .padding(start = 16.dp, end = 16.dp, top = topPad + 12.dp, bottom = 110.dp),
+            .padding(start = 16.dp, end = 16.dp, top = topPad + 12.dp, bottom = 116.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
 
