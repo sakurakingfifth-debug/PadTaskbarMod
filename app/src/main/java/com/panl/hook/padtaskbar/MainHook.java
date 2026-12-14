@@ -482,8 +482,10 @@ public class MainHook implements IXposedHookLoadPackage {
         // 17.5.4 起 ScreenUtils 被混淆成 wn9（类里还留着 "ScreenUtils" 字符串常量），
         // 判断折叠屏展开的方法也从 isFoldScreenExpanded 变成了 j()。
         // 17.5.5 的类名又换过一次：bo9 → zn9（方法还是 j）。这类混淆名每个版本都会变，只能往候选里加。
+        // 17.6.3 又换了一次名：zn9 -> sp9。这个类同时提供 j()（折叠屏展开）和
+        // d()（「底栏该有模糊背景」的机型开关，setDockerBackground 的第二道闸）。
         final Class<?> screenUtils = findOptional(cl, "dock 折叠屏判断",
-                "com.android.common.util.ScreenUtils", "wn9", "bo9", "zn9");
+                "com.android.common.util.ScreenUtils", "wn9", "bo9", "zn9", "sp9");
         final Class<?> propsCompanion = XposedHelpers.findClass(
                 "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
         final Class<?> propsClass = XposedHelpers.findClass(
