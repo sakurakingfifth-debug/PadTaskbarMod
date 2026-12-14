@@ -37,7 +37,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 看到哪一版就说明跑的是哪一版；看不到就说明 APK 根本没更新成功。
      * 改版本号时两边都要改（这里和 app/build.gradle）。
      */
-    private static final String VERSION = "v3.01 (202)";
+    private static final String VERSION = "v3.02 (203)";
 
     /** 要接管的三类尺寸资源（原版：高 44dp、图标 26dp、触控区高 42dp）。 */
     private static final String[] N_HEIGHT = {"oplus_taskbar_height_normal"};
@@ -69,6 +69,15 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 桌面底栏模糊：只在 OplusHotseat 自己的方法里放行几个判断，作用域靠这个标记限定。 */
     private static final ThreadLocal<Boolean> sInDockBg = new ThreadLocal<>();
+    /** 正在执行 ROM 自己的 setDockerBackground（可能是主题切换 / 壁纸亮度变化触发的）。 */
+    private static final ThreadLocal<Boolean> sInSeatBuild = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> sSeatBuildPrev = new ThreadLocal<>();
+    /** 已经建好的底栏背景不是模糊层时，重新走一次 ROM 流程的节流 / 次数（每个 Dock 视图一份）。 */
+    private static volatile long sUpgradeAt;
+    private static volatile int sUpgradeTries;
+    private static volatile java.lang.ref.WeakReference<android.view.View> sUpgradeSeat;
+    /** 主题（深浅色）变了：下一次绘制强制让 ROM 用新颜色重建模糊背景。 */
+    private static volatile boolean sThemeDirty;
     private static volatile ClassLoader sLoader;
     /** 底栏（Dock）自己的模糊控制器实例，用来精确限定圆角修改的作用域。 */
     private static volatile Object sDockBlurProp;
@@ -373,7 +382,20 @@ public class MainHook implements IXposedHookLoadPackage {
     // ==================== 桌面底栏模糊背景 ====================
 
     private static boolean inDockBg() {
-        return Boolean.TRUE.equals(sInDockBg.get());
+        return Boolean.TRUE.equals(sInDockBg.get()) || Boolean.TRUE.equals(sInSeatBuild.get());
+    }
+
+    /**
+     * 这个 drawable 是不是「真的模糊层」。
+     *
+     * <p>17.6.3 上 ROM 会先建一个纯色 {@code GradientDrawable} 兜底，之后即使模糊条件成立也不会自己换掉
+     * （{@code setDockerBackground} 只在 mDockerBackgroundDrawable 为 null 时才被调）。
+     * 纯色在亮色主题下看着像磨砂，到了深色主题就是一块死黑 —— 用户反馈的「暗色丢模糊」就是它。
+     */
+    private static boolean isBlurDrawable(Object d) {
+        if (!(d instanceof android.graphics.drawable.Drawable)) return false;
+        String n = d.getClass().getName();
+        return n.contains("Blur") || n.contains("RenderEffect");
     }
 
     /** 进入「底栏背景」流程：这期间放行几个原本只对折叠屏 / 平板成立的判断。 */
@@ -481,6 +503,24 @@ public class MainHook implements IXposedHookLoadPackage {
         int n1 = XposedBridge.hookAllMethods(propsCompanion, "isSupportNewBlur", yesInDock).size();
         // 拦截 1：让"折叠屏展开"这个判断在底栏流程里放行，否则背景会被直接删掉
         int n2 = hookFirstMethod(screenUtils, new String[]{"isFoldScreenExpanded", "j"}, yesInDock);
+        // 拦截 1.5（17.6.3 新增的第二道闸）：`setDockerBackground` 现在要求
+        //   isSupportNewBlur() && sp9.d()   // 17.5.4 里这个类是 wn9
+        // sp9.d() = j() || zy.B1()，手机上恒 false —— 于是哪怕 isSupportNewBlur 被放行，
+        // 也只建纯色 GradientDrawable（日志里 blurProp=null 就是它）。深色主题下纯色是死黑，
+        // 看上去就是「悬浮栏的模糊丢了」。这里在底栏建背景期间把它也按成 true。
+        final XC_MethodReplacement dockerGate = new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam p) throws Throwable {
+                if (blurOn() && inDockBg()) {
+                    logOnce("force_" + p.method.getName() + "_gate",
+                            "dock: " + p.method.getName() + " (dock bg gate) -> true (forced)");
+                    return Boolean.TRUE;
+                }
+                return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
+            }
+        };
+        int n10 = screenUtils == null ? 0
+                : XposedBridge.hookAllMethods(screenUtils, "d", dockerGate).size();
 
         // 注意：`setBlurParams(int,int,int,int)` 的四个参数是
         // (blendMode, blendColor, mixColor, 未使用)，**没有模糊半径**。
@@ -489,10 +529,23 @@ public class MainHook implements IXposedHookLoadPackage {
         // 所以这里不做任何替换（1.27 起）。
         int n3 = 0;
 
-        // 桌面自己的流程跑完后：保证背景可见（alpha 不是 0），并把 Dock 圆角改掉
+        // 桌面自己的流程跑完后：保证背景可见（alpha 不是 0），并把 Dock 圆角改掉。
+        // before 里打上「正在 ROM 建背景」的标记：17.6.3 里主题切换 / 壁纸亮度变化会由 ROM
+        // 自己调这个方法，那种调用不在我们的 enterDock 里，两个闸门都会返回 false，
+        // 结果就是「一换深色，模糊背景被纯色顶掉」。
         XC_MethodHook afterBuild = new XC_MethodHook() {
             @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                sSeatBuildPrev.set(sInSeatBuild.get());
+                sInSeatBuild.set(Boolean.TRUE);
+            }
+
+            @Override
             protected void afterHookedMethod(MethodHookParam p) {
+                Boolean prev = sSeatBuildPrev.get();
+                sSeatBuildPrev.remove();
+                if (prev == null) sInSeatBuild.remove();
+                else sInSeatBuild.set(prev);
                 Object prop = field(p.thisObject, "mBlurProp");
                 if (prop != null) sDockBlurProp = prop;
                 if (blurOn()) forceDockAlpha(p.thisObject);
@@ -585,12 +638,22 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (!blurOn() && !sRadiusDockOn) {
                         return XposedBridge.invokeOriginalMethod(p.method, p.thisObject, p.args);
                     }
-                    if (field(p.thisObject, "mDockerBackgroundDrawable") != null) return null;
+                    Object bg = field(p.thisObject, "mDockerBackgroundDrawable");
+                    if (bg != null) {
+                        // 已经有背景，但它是纯色兜底（不是模糊层），而模糊是开着的：
+                        // 17.6.3 上 ROM 不会自己把它换掉，换主题后就是一块死黑。这里重建一次。
+                        if (blurOn() && !isBlurDrawable(bg) && p.thisObject instanceof android.view.View
+                                && allowUpgrade((android.view.View) p.thisObject)) {
+                            rebuildDockBlur((android.view.View) p.thisObject);
+                        }
+                        return null;
+                    }
                     // 建背景必须在「dock 流程内」，isSupportNewBlur / 折叠展开这两个判断才会被放行
                     final Boolean prev = enterDock(true);
                     try {
                         XposedHelpers.callMethod(p.thisObject, "setDockerBackground");
-                        logOnce("buildDockerBg", "dock: 自主补建底栏背景（ROM 的机型闸门在手机上恒 false）");
+                        logOnce("buildDockerBg", "dock: 自主补建底栏背景（ROM 的机型闸门在手机上恒 false）"
+                                + " -> " + name(field(p.thisObject, "mDockerBackgroundDrawable")));
                     } catch (Throwable t) {
                         logOnce("buildDockerBgFail", "dock: 补建底栏背景失败: " + t);
                     } finally {
@@ -616,6 +679,27 @@ public class MainHook implements IXposedHookLoadPackage {
         };
         int n6 = XposedBridge.hookAllMethods(seat, "onDraw", drawHook).size()
                 + XposedBridge.hookAllMethods(seat, "dispatchDraw", drawHook).size();
+
+        // 深浅色切换：让下一帧重新问 ROM 要一次背景（blend 颜色按当前 uiMode 取）。
+        // 不这样做的话，深色下可能一直沿用亮色时建的纯色层 —— 表现就是「一换深色，模糊没了」。
+        int n11 = 0;
+        try {
+            n11 = XposedBridge.hookAllMethods(seat, "onConfigurationChanged", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (!dockOn()) return;
+                    sThemeDirty = true;
+                    sUpgradeTries = 0;
+                    sUpgradeAt = 0;
+                    if (p.thisObject instanceof android.view.View) {
+                        ((android.view.View) p.thisObject).invalidate();
+                    }
+                    logOnce("themeDirty", "dock: 深浅色变化 -> 下一帧重建模糊背景");
+                }
+            }).size();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "dock onConfigurationChanged hook failed: " + t);
+        }
 
         // 构造后先把"可见"打开，并打一条汇总日志，方便一次日志定位到底卡在哪一步
         XposedBridge.hookAllConstructors(seat, new XC_MethodHook() {
@@ -647,7 +731,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 + ", setBlurParams=" + n3 + ", setDockerBackground=" + n4
                 + ", updateBlurParams=" + n5 + ", onDraw=" + n6
                 + ", getHotseatNormalBgDrawable=" + n7
-                + ", updateDockerBgIfNecessary=" + n8 + ")");
+                + ", updateDockerBgIfNecessary=" + n8
+                + ", dockerGate=" + n10 + ", configChange=" + n11 + ")");
     }
 
     /**
@@ -1282,11 +1367,21 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             setBoolField(self, "mBackgroundVisible", true);
             refreshDockRadiusCfg();
-            if (field(self, "mDockerBackgroundDrawable") != null) {
-                forceDockAlpha(self);
-                // 背景已经建好了：这里补一次圆角（构造时高度可能还是 0，那一次会跳过）
-                applyDockRadius(field(self, "mBlurProp"), self, false);
-                return;
+            Object bgNow = field(self, "mDockerBackgroundDrawable");
+            if (bgNow != null) {
+                // 模糊开着却只有纯色层（或者刚切了深浅色）：让 ROM 按当前主题重建一次模糊背景。
+                if (self instanceof android.view.View
+                        && (sThemeDirty || (blurOn() && !isBlurDrawable(bgNow)))
+                        && allowUpgrade((android.view.View) self)) {
+                    rebuildDockBlur((android.view.View) self);
+                    bgNow = field(self, "mDockerBackgroundDrawable");
+                }
+                if (bgNow != null) {
+                    forceDockAlpha(self);
+                    // 背景已经建好了：这里补一次圆角（构造时高度可能还是 0，那一次会跳过）
+                    applyDockRadius(field(self, "mBlurProp"), self, false);
+                    return;
+                }
             }
             // 桌面还没建出背景。setDockerBackground 里会 new Canvas / Paint / RectF，
             // 不能每帧都试，这里按 200ms 一次、最多 30 次（约 6 秒）节流。
@@ -1307,11 +1402,58 @@ public class MainHook implements IXposedHookLoadPackage {
             if (field(self, "mDockerBackgroundDrawable") == null) {
                 fallbackDockBackground(self);
             } else {
+                sThemeDirty = false;   // 这次是用当前主题建的
                 forceDockAlpha(self);
             }
         } catch (Throwable t) {
             logOnce("onDrawFail", "dock: draw tick failed: " + t);
         }
+    }
+
+    /**
+     * 纯色兜底 -> 模糊层 的重建是否还可以再试。
+     *
+     * <p>只对同一个 Dock 视图计数；换主题时 {@code sThemeDirty} 会把计数清零。
+     * 每次间隔 800ms 起步，最多 6 次（足够覆盖「View 还没 attach / 尺寸还是 0」的启动早期）。
+     */
+    private static boolean allowUpgrade(android.view.View seat) {
+        long now = android.os.SystemClock.uptimeMillis();
+        java.lang.ref.WeakReference<android.view.View> ref = sUpgradeSeat;
+        if (ref == null || ref.get() != seat) {
+            sUpgradeSeat = new java.lang.ref.WeakReference<>(seat);
+            sUpgradeTries = 0;
+            sUpgradeAt = 0;
+        }
+        if (sUpgradeTries >= 6) return false;
+        if (now - sUpgradeAt < 800) return false;
+        sUpgradeAt = now;
+        sUpgradeTries++;
+        return true;
+    }
+
+    /**
+     * 在「底栏流程内」再调一次 ROM 的 {@code setDockerBackground()}。
+     *
+     * <p>17.6.3 的模糊分支要多过一道 {@code sp9.d()}（手机上恒 false），
+     * 这里两个闸门都被 hook 放行，于是 ROM 会自己建 mBlurProp、按当前主题取 blend 颜色、
+     * 并把 mDockerBackgroundDrawable 换成 BlurTransitionDrawable / RenderEffectDrawable。
+     * 深色主题和亮色走的是同一段代码，只是 blend 颜色不同 —— 模糊不会再丢。
+     */
+    private static void rebuildDockBlur(android.view.View seat) {
+        sThemeDirty = false;
+        final Boolean prev = enterDock(true);
+        try {
+            XposedHelpers.callMethod(seat, "setDockerBackground");
+            Object bg = field(seat, "mDockerBackgroundDrawable");
+            XposedBridge.log(TAG + "dock: 重建背景 -> " + name(bg)
+                    + (isBlurDrawable(bg) ? "（模糊层）" : "（仍是纯色，稍后再试）")
+                    + " blurProp=" + name(field(seat, "mBlurProp")));
+        } catch (Throwable t) {
+            logOnce("rebuildBgFail", "dock: 重建背景失败: " + t);
+        } finally {
+            exitDock(prev);
+        }
+        seat.invalidate();
     }
 
     /** 一条日志说明底栏背景现在的状态：有没有 drawable、alpha 多少、有几个图标、模糊控制器是什么。 */
@@ -1409,20 +1551,30 @@ public class MainHook implements IXposedHookLoadPackage {
         sFallbackCount++;
         android.content.Context ctx = target.getContext();
 
-        // 1) 直接调桌面自己的 prepareBlur（1.5 在任务栏上验证过能成功）
+        // 1) 走桌面自己的模糊工厂。17.6.3 起 ROM 用 RenderEffect（UniRender）和老的 LayerBlur
+        //    两套实现，BlurBaseFactory 会按 sys.unirender 分派；直接调 OplusBlurProperties.prepareBlur
+        //    在这些机器上恒 null（日志里的 `prepareBlur returned null` 就是它），深色下就只剩纯色层。
         try {
-            Class<?> companion = XposedHelpers.findClass(
-                    "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
-            Object props = callStaticLoose(companion, "prepareBlur", target, ctx, false, false, 4, false);
+            Object props = null;
+            Class<?> factory = findOptional(cl, "dock blur factory",
+                    "com.android.launcher3.uioverrides.states.blurdrawable.BlurBaseFactory");
+            if (factory != null) {
+                props = callStaticLoose(factory, "prepareBlurBase",
+                        target, ctx, false, false, 4, true);
+            }
+            if (props == null) {
+                Class<?> companion = XposedHelpers.findClass(
+                        "com.android.launcher3.uioverrides.states.blurdrawable.OplusBlurProperties$Companion", cl);
+                props = callStaticLoose(companion, "prepareBlur", target, ctx, false, false, 4, false);
+            }
             if (props != null) {
                 android.graphics.drawable.Drawable bg = target.getBackground();
-                if (bg != null) {
-                    bg.setAlpha(255);
-                    logOnce("ownBlur", "dock: own blur attached, bg=" + name(bg));
-                    return;
-                }
+                if (bg != null) bg.setAlpha(255);
+                logOnce("ownBlur", "dock: own blur attached, prop=" + name(props)
+                        + " bg=" + name(bg));
+                return;
             }
-            logOnce("ownBlurNull", "dock: prepareBlur returned null or set no background");
+            logOnce("ownBlurNull", "dock: prepareBlurBase / prepareBlur 都返回 null");
         } catch (Throwable t) {
             logOnce("ownBlurErr", "dock: prepareBlur failed: " + t);
         }
